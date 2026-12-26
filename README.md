@@ -58,6 +58,7 @@ sudo maek rollback blog 8d4fdc7b53e9
 sudo maek stop blog                  # webhooks leave it alone until `start` or `deploy`
 sudo maek reset-config blog          # write its systemd and Caddy files again
 sudo maek logs blog -f
+sudo maek logs                       # webhooks and the deploys they start
 sudo maek exec blog bin/blog remote  # any command from the image, in the running release
 ```
 
@@ -110,7 +111,7 @@ Everything a program prints goes to `/var/log/projects/<name>/app.log`. Lines ar
 
 `/etc/logrotate.d/maek` rotates these files daily and keeps 14. It's yours to edit; updating Maek doesn't replace it. A few lines can be lost at the moment of rotation, because the running program keeps the file open.
 
-Starts, stops and crashes are in the journal: `journalctl -u 'maek-<name>@*'`. Maek's own output is under `-u maek-work`.
+Starts, stops and crashes are in the journal: `journalctl -u 'maek-<name>@*'`. Webhooks and the deploys they start are there too: `maek logs`, without a name.
 
 ## Webhook
 
@@ -120,7 +121,7 @@ curl -fsS -X POST https://deploy.example.com/webhook/deploy \
   -d '{"service":"blog"}'
 ```
 
-It answers `202` once the deploy is queued, not when it's done; follow it with `journalctl -u maek-work`. Asking for an unknown project does nothing, and the image always comes from the project file.
+It answers `202` once the deploy is queued, not when it's done; follow it with `sudo maek logs -f`. Asking for an unknown project does nothing, and the image always comes from the project file.
 
 To require a token, put `MAEK_WEBHOOK_TOKEN=...` (16 characters or more) in `/etc/maek/webhook.env` with mode `600`, restart `maek-webhook`, and send it as `X-Webhook-Token`.
 

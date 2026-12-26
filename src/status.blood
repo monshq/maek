@@ -180,7 +180,7 @@ priv fn show_shared(paint: Paint) -> str needs { maek.Machine } fails { Failure 
     out.push(file(paint, "webhook", "$UNITS/maek-webhook.service", "", true)?)
     out.push(file(paint, "token", "/etc/maek/webhook.env", secret_note(paint, "/etc/maek/webhook.env"), false)?)
     out.push(file(paint, "deploys", "$UNITS/maek-work.path", "starts maek-work.service", true)?)
-    out.push(file(paint, "", "$UNITS/maek-work.service", "its log: journalctl -u maek-work", true)?)
+    out.push(file(paint, "", "$UNITS/maek-work.service", "its log: maek logs", true)?)
     out.push(file(paint, "registry", REGISTRY_AUTH, secret_note(paint, REGISTRY_AUTH), false)?)
     out.push(file(paint, "user", "/etc/sysusers.d/maek.conf", "", true)?)
     out.push(file(paint, "queue", "/etc/tmpfiles.d/maek.conf", "", true)?)

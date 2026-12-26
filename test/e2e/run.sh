@@ -120,7 +120,9 @@ check "rollback works without the registry" "is live" "$(on 'maek rollback blog'
 check "v1 serves again" "v1|" "$(page)"
 check "a webhook after a rollback is accepted" '"status":"queued"' "$(hook "$token" blog)"
 sleep 1
-check "but skipped, because the project is pinned" "skipped, a person rolled it back" "$(on 'journalctl -u maek-work -o cat -n 5 --no-pager')"
+check "but skipped, because the project is pinned" "skipped, a person rolled it back" "$(on 'maek logs')"
+check "maek logs shows the webhook too" "webhook: queued blog" "$(on 'maek logs')"
+check "and can follow" "webhook: queued blog" "$(on 'timeout 2 maek logs -f')"
 report=$(on 'maek status blog')
 check "status shows the pin" "pinned" "$report"
 for file in /etc/maek/projects/blog.yaml /etc/maek/secrets/blog.env /etc/systemd/system/maek-blog@.service /10-maek.conf /etc/caddy/maek/blog.caddy /etc/caddy/sites/blog.caddy /srv/projects/blog/data /var/log/projects/blog/app.log; do

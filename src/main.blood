@@ -12,6 +12,7 @@ const USAGE: str = """
       maek stop NAME | start NAME        a stopped project ignores webhooks
       maek reset-config NAME             write its systemd and Caddy files again
       maek logs NAME [-f]                the program's output
+      maek logs [-f]                     maek's own: webhooks and the deploys they start
       maek exec NAME COMMAND [ARG...]    run a command in the running release
 
       maek serve [PORT]                  take webhooks (default port 8099)
@@ -43,14 +44,20 @@ priv fn show_releases(name: str) needs { maek.Machine } fails { Failure } {
     }
 }
 
+/// Shows a program's output, or without a name, what Maek did itself: webhooks and their deploys.
 priv fn show_logs(name: str, follow: bool) needs { maek.Machine } fails { Failure } {
-    let _ = load_project(name)?
-    let path = log_path(name)
-    if !exists(path)? { fail Failure { message: "$name has no log yet: $path does not exist" } }
-    let cmd = std.sys.command("tail")
-    cmd.args = ["--lines", "200"]
-    if follow { cmd.args.push("--follow=name") }
-    cmd.args.push(path)
+    let cmd = std.sys.command(if name.len() == 0 { "journalctl" } else { "tail" })
+    if name.len() == 0 {
+        cmd.args = ["--unit", "maek-webhook", "--unit", "maek-work", "--lines", "200", "--no-pager"]
+        if follow { cmd.args.push("--follow") }
+    } else {
+        let _ = load_project(name)?
+        let path = log_path(name)
+        if !exists(path)? { fail Failure { message: "$name has no log yet: $path does not exist" } }
+        cmd.args = ["--lines", "200"]
+        if follow { cmd.args.push("--follow=name") }
+        cmd.args.push(path)
+    }
     cmd.stdout = .Inherit
     cmd.stderr = .Inherit
     try { let _ = std.sys.Process.run_status(cmd)? } catch { e => fail Failure.from_io("reading logs", e) }
@@ -88,7 +95,7 @@ priv fn run_command(args: Vec<str>) needs { std.sys.Host } fails { Failure } {
         _ => 1
     }
     if args.len() > most { fail usage("too many arguments for '$verb'") }
-    let named = verb == "deploy" || verb == "rollback" || verb == "releases" || verb == "stop" || verb == "start" || verb == "reset-config" || verb == "logs" || verb == "exec"
+    let named = verb == "deploy" || verb == "rollback" || verb == "releases" || verb == "stop" || verb == "start" || verb == "reset-config" || verb == "exec"
     if named && name.len() == 0 { fail usage("'$verb' needs a project name") }
     match verb {
         "validate" => {
@@ -109,8 +116,10 @@ priv fn run_command(args: Vec<str>) needs { std.sys.Host } fails { Failure } {
         "start" => start(name)?
         "reset-config" => reset_config(name)?
         "logs" => {
-            if third.len() > 0 && third != "-f" { fail usage("expected: maek logs NAME [-f]") }
-            show_logs(name, third == "-f")?
+            let own = name.len() == 0 || name == "-f"
+            let flag = if own { name.clone() } else { third.clone() }
+            if (flag.len() > 0 && flag != "-f") || (own && args.len() > 2) { fail usage("expected: maek logs [NAME] [-f]") }
+            show_logs(if own { "" } else { name.clone() }, flag == "-f")?
         }
         "exec" => {
             if args.len() < 3 { fail usage("expected: maek exec NAME COMMAND [ARG...]") }
