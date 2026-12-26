@@ -1,0 +1,120 @@
+/// Turning an image from the registry into a directory systemd can run.
+namespace maek
+
+@derive(std.Json)
+struct ImageConfig {
+    Env: Option<Vec<str>> = .None
+    Entrypoint: Option<Vec<str>> = .None
+    Cmd: Option<Vec<str>> = .None
+    WorkingDir: str = ""
+}
+
+@derive(std.Json)
+struct ImageInfo {
+    Id: str
+    Digest: str = ""
+    Config: ImageConfig
+}
+
+const REGISTRY_AUTH: str = "/etc/maek/registry-auth.json"
+
+/// Pulls the image and unpacks it, unless that exact image is already on disk.
+pub fn fetch_release(p: Project, image: str) -> Release needs { maek.Machine } fails { Failure } {
+    say("${p.name}: pulling $image")
+    let pull: Vec<str> = ["pull", "--quiet"]
+    if exists(REGISTRY_AUTH)? { pull.push("--authfile=$REGISTRY_AUTH") }
+    pull.push(image.clone())
+    let _ = run_for(SLOW, "podman", pull)?
+    let text = run("podman", ["image", "inspect", image.clone()])?
+    let infos = try { std.json.decode<Vec<ImageInfo>>(text)? } catch {
+        _ => fail Failure { message: "podman image inspect answered something unexpected" }
+    }
+    let info = infos.get_view(0) ?? fail Failure { message: "podman knows nothing about $image" }
+    if info.Id.len() < 12 || !plain(info.Id, "") { fail Failure { message: "podman gave a strange image id" } }
+    let id = info.Id[0..12].clone()
+
+    if exists("${release_dir(p.name, id)}/release.json")? { return load_release(p.name, id)? }
+
+    let command = info.Config.Entrypoint.clone() ?? []
+    for word in info.Config.Cmd.clone() ?? [] { command.push(word.clone()) }
+    let release = Release {
+        id
+        image: image.clone()
+        digest: info.Digest.clone()
+        created: now_seconds()
+        command
+        env: info.Config.Env.clone() ?? []
+        workdir: if info.Config.WorkingDir.len() > 0 { info.Config.WorkingDir.clone() } else { "/" }
+    }
+    unpack(p, release, info.Id)?
+    release
+}
+
+/// Unpacks into a temporary directory and renames it at the end, so a release directory with a
+/// final name is always complete.
+priv fn unpack(p: Project, release: Release, image_id: str) needs { maek.Machine } fails { Failure } {
+    say("${p.name}: unpacking release ${release.id}")
+    let part = "${home(p.name)}/releases/.part-${release.id}"
+    remove(part)?
+    make_dir("$part/rootfs")?
+    let container = run("podman", ["create", image_id.clone(), "maek-unpack"])?
+    let filled = try fill(p, release, container, part)
+    let _ = succeeds("podman", ["rm", container])
+    if filled is .Err(e) {
+        clean_up(try remove(part))
+        fail Failure { message: e.message.clone() }
+    }
+}
+
+priv fn fill(p: Project, release: Release, container: str, part: str) needs { maek.Machine } fails { Failure } {
+    let _ = run_for(SLOW, "podman", ["export", "--output", "$part/image.tar", container.clone()])?
+    let _ = run_for(SLOW, "tar", ["-xf", "$part/image.tar", "-C", "$part/rootfs", "--no-same-owner"])?
+    remove("$part/image.tar")?
+    // The program may read its release but not change it.
+    let owner = if p.kind is .Static { "root:root" } else { "root:${user_name(p.name)}" }
+    let _ = run_for(SLOW, "chown", ["-Rh", owner, "$part/rootfs"])?
+    let _ = run_for(SLOW, "chmod", ["-R", "u+rwX,go+rX,go-w", "$part/rootfs"])?
+    write("$part/release.json", std.json.encode(release))?
+    let _ = run("chmod", ["755", part.clone()])?
+    try { std.sys.Fs.rename(part, release_dir(p.name, release.id))? } catch { e => fail Failure.from_io("finishing the release", e) }
+}
+
+pub fn load_release(name: str, id: str) -> Release needs { std.sys.Fs } fails { Failure } {
+    let path = "${release_dir(name, id)}/release.json"
+    if !exists(path)? { fail Failure { message: "$name has no release $id on disk" } }
+    try { std.json.decode<Release>(read(path)?)? } catch {
+        std.json.Bad { .. } => fail Failure { message: "$path is damaged" }
+        Failure { message } => fail Failure { message }
+    }
+}
+
+/// Every complete release on disk, newest first.
+pub fn releases_of(name: str) -> Vec<Release> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<Release> = []
+    for id in names_in("${home(name)}/releases")? {
+        if id.starts_with(".") { continue }
+        out.push(load_release(name, id)?)
+    }
+    out.sort_by({ a, b => if a.created > b.created { .Less } else if a.created < b.created { .Greater } else { .Equal } })
+    out
+}
+
+/// The command to run, with an absolute program path. systemd won't search the image's `PATH`.
+pub fn resolve_command(p: Project, release: Release) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let words = if p.command.len() > 0 { p.command.clone() } else { release.command.clone() }
+    let program = words.get(0) ?? fail Failure { message: "${p.name}: the image names no command; set `command`" }
+    if program.starts_with("/") { return words }
+    if program.contains("/") {
+        words[0] = std.path.normalize(std.path.join(release.workdir, program))
+        return words
+    }
+    let path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    for entry in release.env { if entry.starts_with("PATH=") { path = entry[5..entry.len()].clone() } }
+    for dir in path.split(":") {
+        if dir.starts_with("/") && exists("${release_dir(p.name, release.id)}/rootfs$dir/$program")? {
+            words[0] = "$dir/$program"
+            return words
+        }
+    }
+    fail Failure { message: "${p.name}: '$program' is not in the image" }
+}

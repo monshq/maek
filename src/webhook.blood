@@ -1,0 +1,74 @@
+/// The webhook CI calls, and the queue between it and the deploys.
+///
+/// `maek serve` faces the network, so it runs without privileges and can only leave a project's
+/// name in the queue. systemd sees the name and starts `maek work`, which runs as root and never
+/// reads anything from a request except that name.
+namespace maek
+
+pub const QUEUE: str = "/run/maek/queue"
+const TOKEN: str = "MAEK_WEBHOOK_TOKEN"
+const ROUTE_DEPLOY: u32 = 1
+const ROUTE_HEALTH: u32 = 2
+
+@derive(std.Json)
+struct HookRequest { service: str }
+
+@derive(std.Json)
+struct HookAnswer {
+    status: str
+    service: str
+}
+
+/// Puts a project in the queue. Asking twice before the deploy starts is one deploy.
+pub fn enqueue(name: str) needs { std.sys.Fs } fails { Failure } { write("$QUEUE/$name", "")? }
+
+pub layer Hook(move token: str): http.App needs { std.sys.Fs, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/webhook/deploy", ROUTE_DEPLOY)?
+        b.add(.Get, "/health", ROUTE_HEALTH)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id == ROUTE_HEALTH { return http.Response.text(200, "ok\n") }
+        let given = req.header("X-Webhook-Token") ?? ""
+        if token.len() > 0 && !std.crypto.ct_eq(given, token) { return http.Response.error_json(401, "unauthorized", "wrong or missing X-Webhook-Token") }
+        let body = try { req.json<HookRequest>()? } catch { http.Answered { .. } => return http.Response.error_json(400, "bad_request", "expected {\"service\": \"<name>\"}") }
+        if !valid_name(body.service) || !(exists("$CONFIG/${body.service}.yaml") ?? false) {
+            return http.Response.error_json(404, "unknown_service", "no such project")
+        }
+        if (try enqueue(body.service)) is .Err(e) {
+            say("webhook: ${e.message}")
+            return http.Response.error_json(500, "queue_failed", "could not queue the deploy")
+        }
+        say("webhook: queued ${body.service}")
+        http.Response.json(202, HookAnswer { status: "queued", service: body.service.clone() })
+    }
+}
+
+/// The token requests must carry, or empty when anyone may ask for a deploy. All an open webhook
+/// can do is deploy the image a project file already names.
+pub fn token_from_env() -> str needs { std.sys.Env } fails { Failure } {
+    let token = std.sys.Env.var(TOKEN) ?? ""
+    if token.len() > 0 && token.len() < 16 { fail Failure { message: "$TOKEN must have at least 16 characters, or be left out" } }
+    token
+}
+
+/// Deploys everything in the queue. A name is removed before its deploy starts, so a request that
+/// arrives during a deploy leads to another one. Returns how many deploys failed.
+pub fn work_queue() -> u64 needs { maek.Machine } fails { Failure } {
+    let failed: u64 = 0
+    loop {
+        let names = names_in(QUEUE)?
+        if names.len() == 0 { break }
+        for name in names {
+            remove("$QUEUE/$name")?
+            if !valid_name(name) { continue }
+            if (try deploy(name, "", true)) is .Err(e) {
+                failed += 1
+                say("$name: ${e.message}")
+            }
+        }
+    }
+    failed
+}

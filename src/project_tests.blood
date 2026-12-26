@@ -1,0 +1,56 @@
+namespace maek
+
+fn refused(text: str) -> str {
+    try { let _ = Project.parse("blog", text)?; "accepted" } catch { Failure { message } => message }
+}
+
+test "a full project file is read" {
+    let p = Project.parse("photo_shop", """
+        image: cr.example.com/photo_shop:latest
+        hosts: [shop.example.com]
+        port: 4100
+        port_env: APP_PORT
+        env:
+          APP_HOST: shop.example.com
+          POOL: 5
+        env_file: /etc/maek/secrets/photo_shop.env
+        memory: 512M
+        health_path: /
+        """)?
+    assert p.kind == .App && p.strategy == .BlueGreen
+    assert p.port == 4100 && p.port_env == "APP_PORT" && p.keep == 5
+    assert p.hosts.len() == 1 && p.hosts[0] == "shop.example.com"
+    assert p.env.len() == 2 && p.env[1].value == "5"
+}
+
+test "mistakes are named" {
+    assert refused("image: a\nprot: 1").contains("unknown key 'prot'")
+    assert refused("port: 4000").contains("image is required")
+    assert refused("image: a").contains("strategy: restart")
+    assert refused("image: a\nport: 80").contains("between 1024")
+    assert refused("image: a\nport: 4000\nenv: {PORT: 1}").contains("must not set PORT")
+    assert refused("image: a\nport: 4000\nmemory: lots").contains("memory")
+    assert refused("image: a\nport: 4000\nkeep: 1").contains("keep")
+    assert refused("image: a\nport: 4000\nport: 5000").contains("not valid YAML")
+    assert refused("image: --privileged\nport: 4000").contains("image has")
+    assert refused("type: static\nimage: a").contains("needs root")
+    assert refused("type: static\nimage: a\nroot: /a/../b").contains("needs root")
+    assert refused("image: a\nport: 4000\nhosts: ['a { }']").contains("not a valid host")
+}
+
+test "names stay safe for paths and units" {
+    assert valid_name("photo_shop") && valid_name("a1-b")
+    for name in ["", "A", "1a", "../x", "a/b", "a b", "a.b", "abcdefghijklmnopqrstuvwxyza"] {
+        assert !valid_name(name)
+    }
+}
+
+test "projects may not share ports or hosts" {
+    let a = Project.parse("a", "image: a\nport: 4000\nhosts: [x.y]")?
+    let near = Project.parse("b", "image: b\nport: 4001")?
+    let far = Project.parse("c", "image: c\nport: 4002")?
+    let same = Project.parse("d", "image: d\nport: 5000\nhosts: [x.y]")?
+    assert (try check_together([a.clone(), near])) is .Err(_)
+    assert (try check_together([a.clone(), far])) is .Ok(_)
+    assert (try check_together([a, same])) is .Err(_)
+}

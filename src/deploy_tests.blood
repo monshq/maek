@@ -1,0 +1,313 @@
+namespace maek
+
+/// What the pretend machine does next, and what it has done.
+struct Pretend {
+    image: str = "aaaaaaaaaaaaaaaa"
+    healthy: bool = true
+    caddy_ok: bool = true
+    pull_ok: bool = true
+    active: Vec<str> = []
+    calls: Vec<str> = []
+}
+
+service Stage {
+    fn set(image: str, healthy: bool, caddy_ok: bool)
+    fn registry_down()
+    fn crash(unit: str)
+    fn active() -> Vec<str>
+    fn calls() -> Vec<str>
+}
+
+/// systemd, Podman, Caddy and curl, as far as Maek can tell.
+layer FakeMachine: std.sys.Process, Stage {
+    let world: std.sync.Shared<std.sync.Mutex<Pretend>> = std.sync.Shared.new_mutex<Pretend>(Pretend {})
+
+    fn set(image: str, healthy: bool, caddy_ok: bool) {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            w.image = image.clone()
+            w.healthy = healthy
+            w.caddy_ok = caddy_ok
+        })
+    }
+    fn registry_down() { std.sync.Shared.with_mutex(world, { mut w => w.pull_ok = false }) }
+    fn crash(unit: str) { std.sync.Shared.with_mutex(world, { mut w => w.active = w.active.filter({ u => u != unit }) }) }
+    fn active() -> Vec<str> { std.sync.Shared.with_mutex(world, { w => w.active.clone() }) }
+    fn calls() -> Vec<str> { std.sync.Shared.with_mutex(world, { w => w.calls.clone() }) }
+
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let line = "${cmd.program} ${std.text.join(cmd.args, " ")}"
+        let unit = cmd.args.get(cmd.args.len() - 1) ?? ""
+        let verb = cmd.args.get(0) ?? ""
+        let answer = std.sync.Shared.with_mutex(world, { mut w =>
+            w.calls.push(line.clone())
+            let ok = true
+            let out = ""
+            if cmd.program == "podman" && verb == "pull" { ok = w.pull_ok }
+            if cmd.program == "podman" && verb == "image" {
+                out = "[{\"Id\":\"${w.image}\",\"Digest\":\"sha256:${w.image}\",\"Config\":{\"Cmd\":[\"/app/server\"],\"WorkingDir\":\"/app\"}}]"
+            }
+            if cmd.program == "podman" && verb == "create" { out = "box" }
+            if cmd.program == "caddy" { ok = w.caddy_ok }
+            if cmd.program == "curl" { ok = w.healthy }
+            if cmd.program == "systemctl" {
+                if verb == "is-active" { ok = w.active.contains(unit) }
+                if verb == "restart" || verb == "start" || (verb == "enable" && line.contains("--now")) {
+                    if !w.active.contains(unit) { w.active.push(unit.clone()) }
+                }
+                if verb == "stop" || (verb == "disable" && line.contains("--now")) {
+                    w.active = w.active.filter({ u => u != unit })
+                }
+                if verb == "show" { out = if w.active.contains(unit) { "ActiveState=active\nNRestarts=0" } else { "ActiveState=failed\nNRestarts=0" } }
+            }
+            (ok, out)
+        })
+        std.sys.Output { status: if answer.0 { .Code(0) } else { .Code(1) }, stdout: answer.1.clone(), stderr: if answer.0 { "" } else { "refused" } }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/usr/local/bin/maek" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+const ONE: str = "aaaaaaaaaaaaaaaa"
+const TWO: str = "bbbbbbbbbbbbbbbb"
+
+fn write_project(extra: str) needs { std.sys.Fs } fails { Failure } {
+    make_dir(CONFIG)?
+    make_dir(UNITS)?
+    write("$CONFIG/blog.yaml", "image: r/blog:latest\nport: 4000\nhosts: [blog.x]\nhealth_timeout: 3\n$extra")?
+}
+
+fn message_of(r: Result<Outcome, Failure>) -> str {
+    match r { .Err(e) => e.message.clone(), .Ok(_) => "no failure" }
+}
+
+test "a deploy starts the new release, moves traffic, then stops the old one" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        assert deploy("blog", "", false)? == .Changed
+        assert Stage.active() == ["maek-blog@a.service"]
+        Stage.set(TWO, true, true)
+        assert deploy("blog", "", false)? == .Changed
+        assert Stage.active() == ["maek-blog@b.service"]
+        assert read(caddy_path("blog"))?.contains("127.0.0.1:4001")
+        assert State.load("blog")?.release == "bbbbbbbbbbbb"
+        // The new release started before the old one stopped, and the old unit is gone.
+        let calls = Stage.calls()
+        let started = calls.find_index({ c => c == "systemctl restart maek-blog@b.service" })
+        let stopped = calls.find_index({ c => c == "systemctl disable --quiet --now maek-blog@a.service" })
+        assert (started ?? 999) < (stopped ?? 0)
+        assert !exists(slot_path("blog", "a"))?
+    }
+}
+
+test "the same image and settings change nothing, a new setting does" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        let _ = deploy("blog", "", false)?
+        assert deploy("blog", "", true)? == .Unchanged
+        write_project("env: {MODE: loud}")?
+        assert deploy("blog", "", true)? == .Changed
+        write("/s.env", "KEY=1")?
+        write_project("env_file: /s.env")?
+        assert deploy("blog", "", true)? == .Changed
+        write("/s.env", "KEY=2")?
+        assert deploy("blog", "", true)? == .Changed
+        assert deploy("blog", "", true)? == .Unchanged
+    }
+}
+
+test "an unhealthy release never gets traffic and the old one keeps running" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        let _ = deploy("blog", "", false)?
+        let caddy = read(caddy_path("blog"))?
+        Stage.set(TWO, false, true)
+        assert message_of(try deploy("blog", "", false)).contains("not healthy")
+        assert Stage.active() == ["maek-blog@a.service"]
+        assert read(caddy_path("blog"))? == caddy
+        let state = State.load("blog")?
+        assert state.release == "aaaaaaaaaaaa" && state.slot == "a"
+        assert !(state.history[1].ok) && state.history[1].release == "bbbbbbbbbbbb"
+    }
+}
+
+test "a refused caddy config is put back" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        let _ = deploy("blog", "", false)?
+        let caddy = read(caddy_path("blog"))?
+        Stage.set(TWO, true, false)
+        assert message_of(try deploy("blog", "", false)).contains("Caddy refused")
+        assert read(caddy_path("blog"))? == caddy
+        assert Stage.active() == ["maek-blog@a.service"]
+    }
+}
+
+test "a refused first deploy leaves no site behind" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        Stage.set(ONE, true, false)
+        assert message_of(try deploy("blog", "", false)).contains("Caddy refused")
+        assert !exists(site_path("blog"))? && !exists(caddy_path("blog"))?
+    }
+}
+
+test "a person's own files are kept, and their changes are applied" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        let _ = deploy("blog", "", false)?
+        let unit = "${read(unit_path("blog"))?}# mine\n"
+        write(unit_path("blog"), unit)?
+        assert deploy("blog", "", false)? == .Changed
+        write(site_path("blog"), "blog.x {\n\timport maek_blog\n\tencode gzip\n}\n")?
+        Stage.set(TWO, true, true)
+        assert deploy("blog", "", false)? == .Changed
+        assert deploy("blog", "", false)? == .Unchanged
+        assert read(unit_path("blog"))? == unit
+        assert read(site_path("blog"))?.contains("encode gzip")
+    }
+}
+
+fn left() -> u64 needs { std.sys.Fs } fails { Failure } { unapplied(load_project("blog")?, State.load("blog")?)?.len() }
+
+test "settings that no longer reach a person's own files are reported until they do" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("memory: 128M")?
+        let _ = deploy("blog", "", false)?
+        // Editing only the unit is how it's meant to be used.
+        let unit = read(unit_path("blog"))?
+        write(unit_path("blog"), unit.replace("128M", "1G"))?
+        assert left()? == 0
+        write("$CONFIG/blog.yaml", "image: r/blog:latest\nport: 4000\nhosts: [new.x]\nmemory: 256M")?
+        let _ = deploy("blog", "", false)?
+        assert left()? == 2
+        write(unit_path("blog"), unit.replace("128M", "256M"))?
+        assert left()? == 1
+        reset_config("blog")?
+        assert left()? == 0
+        assert read(site_path("blog"))?.contains("new.x {")
+        let kept = names_in(SITES)?.filter({ n => n.starts_with("blog.caddy.before-") })
+        assert kept.len() == 1 && read("$SITES/${kept[0]}")?.contains("blog.x {")
+    }
+}
+
+test "a refused site is put back by reset-config" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        assert (try reset_config("blog")) is .Err(_)
+        let _ = deploy("blog", "", false)?
+        write(site_path("blog"), "mine")?
+        Stage.set(ONE, true, false)
+        assert (try reset_config("blog")) is .Err(_)
+        assert read(site_path("blog"))? == "mine"
+    }
+}
+
+test "the restart strategy never runs two copies and restores the old one" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("strategy: restart")?
+        let _ = deploy("blog", "", false)?
+        Stage.set(TWO, false, true)
+        assert message_of(try deploy("blog", "", false)).contains("not healthy")
+        assert Stage.active() == ["maek-blog@a.service"]
+        let calls = Stage.calls()
+        let stopped = calls.find_index({ c => c == "systemctl stop maek-blog@a.service" })
+        let started = calls.find_index({ c => c == "systemctl restart maek-blog@b.service" })
+        assert (stopped ?? 999) < (started ?? 0)
+    }
+}
+
+test "rollback runs the earlier build, not the tag, and works without the registry" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        let _ = deploy("blog", "", false)?
+        assert message_of(try rollback("blog", "")).contains("no earlier release")
+        Stage.set(TWO, true, true)
+        let _ = deploy("blog", "", false)?
+        Stage.registry_down()
+        assert rollback("blog", "")? == .Changed
+        let state = State.load("blog")?
+        assert state.release == "aaaaaaaaaaaa"
+        assert read(slot_path("blog", state.slot))?.contains("/releases/aaaaaaaaaaaa/rootfs")
+        assert message_of(try rollback("blog", "../../etc")).contains("not a release id")
+    }
+}
+
+test "a stopped project ignores webhooks until a person deploys or starts it" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        let _ = deploy("blog", "", false)?
+        stop("blog")?
+        assert Stage.active() == []
+        assert deploy("blog", "", true)? == .Skipped
+        start("blog")?
+        assert Stage.active() == ["maek-blog@a.service"]
+        assert deploy("blog", "", true)? == .Unchanged
+    }
+}
+
+test "a crashed program is deployed again even when nothing changed" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        let _ = deploy("blog", "", false)?
+        Stage.crash("maek-blog@a.service")
+        assert deploy("blog", "", true)? == .Changed
+        assert Stage.active() == ["maek-blog@b.service"]
+    }
+}
+
+test "a registry failure leaves the running release alone" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        let _ = deploy("blog", "", false)?
+        Stage.registry_down()
+        assert message_of(try deploy("blog", "", false)).contains("podman pull failed")
+        assert Stage.active() == ["maek-blog@a.service"]
+    }
+}
+
+test "old releases are deleted, the running and previous ones stay" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("keep: 2")?
+        for image in ["1aaaaaaaaaaaaaaa", "2aaaaaaaaaaaaaaa", "3aaaaaaaaaaaaaaa", "4aaaaaaaaaaaaaaa"] {
+            Stage.set(image, true, true)
+            let _ = deploy("blog", "", false)?
+        }
+        assert names_in("${home("blog")}/releases")? == ["3aaaaaaaaaaa", "4aaaaaaaaaaa"]
+    }
+}
+
+test "a rollback pins the project until a person deploys" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        let _ = deploy("blog", "", false)?
+        Stage.set(TWO, true, true)
+        let _ = deploy("blog", "", false)?
+        let _ = rollback("blog", "")?
+        assert deploy("blog", "", true)? == .Skipped
+        assert State.load("blog")?.release == "aaaaaaaaaaaa"
+        // A failed deploy leaves the pin; one that works removes it.
+        Stage.set(TWO, false, true)
+        assert (try deploy("blog", "", false)) is .Err(_)
+        assert State.load("blog")?.pinned
+        Stage.set(TWO, true, true)
+        assert deploy("blog", "", false)? == .Changed
+        assert !(State.load("blog")?.pinned)
+        // Rolling back to the running release only pins it, and deploying it only unpins it.
+        assert rollback("blog", "bbbbbbbbbbbb")? == .Unchanged
+        assert State.load("blog")?.pinned
+        assert deploy("blog", "", false)? == .Unchanged
+        assert deploy("blog", "", true)? == .Unchanged
+    }
+}
+
+test "state written before pinning existed still loads" {
+    provide { std.sys.MemFs } {
+        make_dir(home("blog"))?
+        write(state_path("blog"), "{\"release\":\"r1\",\"slot\":\"a\",\"stopped\":false,\"settings\":\"\",\"history\":[]}")?
+        let state = State.load("blog")?
+        assert state.release == "r1" && !state.pinned
+    }
+}

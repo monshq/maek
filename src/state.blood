@@ -1,0 +1,69 @@
+/// What Maek remembers about a project, in `/srv/projects/<name>/state.json`.
+namespace maek
+
+@derive(std.Json, Eq, Show)
+pub struct Event {
+    pub at: u64
+    pub action: str
+    pub release: str
+    pub image: str
+    pub ok: bool
+    pub detail: str = ""
+}
+
+/// The settings a person's own files were generated from. A later change to them in the project
+/// file does nothing by itself, so Maek compares and says so.
+@derive(std.Json, Eq, Show)
+pub struct Seed {
+    pub memory: str = ""
+    pub hosts: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct State {
+    /// The running release's id, or empty before the first deploy.
+    pub release: str = ""
+    pub slot: str = ""
+    /// A person stopped the project, so webhooks leave it alone.
+    pub stopped: bool = false
+    /// A person rolled back, so webhooks must not bring the newer release back.
+    pub pinned: bool = false
+    /// A hash of everything except the release that decides how the project runs.
+    pub settings: str = ""
+    pub seed: Option<Seed> = .None
+    /// Oldest first.
+    pub history: Vec<Event> = []
+}
+
+const HISTORY: u64 = 50
+
+pub fn state_path(name: str) -> str { "${home(name)}/state.json" }
+
+pub fn State.load(name: str) -> State needs { std.sys.Fs } fails { Failure } {
+    let path = state_path(name)
+    if !exists(path)? { return State {} }
+    try { std.json.decode<State>(read(path)?)? } catch {
+        std.json.Bad { .. } => fail Failure { message: "$path is damaged; fix or remove it" }
+        Failure { message } => fail Failure { message }
+    }
+}
+
+pub fn State.save(s: State, name: str) needs { std.sys.Fs } fails { Failure } {
+    write(state_path(name), std.json.encode(s))?
+}
+
+pub fn State.record(mut s: State, move e: Event) {
+    s.history.push(e)
+    if s.history.len() > HISTORY { s.history = s.history.slice(s.history.len() - HISTORY, s.history.len()) }
+}
+
+/// The last release that worked, other than the running one.
+pub fn State.previous(s: State) -> Option<str> {
+    let i = s.history.len()
+    while i > 0 {
+        i -= 1
+        let e = s.history.get_view(i) ?? return .None
+        if e.ok && e.release != s.release { return .Some(e.release.clone()) }
+    }
+    .None
+}

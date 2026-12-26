@@ -1,0 +1,42 @@
+namespace maek
+
+test "times read well" {
+    assert span(5) == "5s" && span(125) == "2m 5s" && span(3 * 3600 + 60) == "3h 1m" && span(2 * DAY + 7200) == "2d 2h"
+}
+
+test "systemd's answers are read, unknown values too" {
+    let h = Health.parse("NRestarts=2\nMemoryCurrent=[not set]\nMemoryMax=infinity\nActiveState=active\nActiveEnterTimestamp=@1700000000\n")
+    assert h.active == "active" && h.restarts == 2 && h.memory == 0 && h.since == 1_700_000_000
+}
+
+test "status lists a project's files and marks missing ones" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("env_file: /s.env\ndata: /data")?
+        write("/s.env", "A=1")?
+        make_dir("/etc/caddy")?
+        write(CADDYFILE, "blog.y {\n\timport maek_blog\n}\n")?
+        let _ = deploy("blog", "", false)?
+        let text = status_report(Paint { on: false }, "")?
+        for path in ["/etc/maek/projects/blog.yaml", "/s.env", unit_path("blog"), slot_path("blog", "a"), site_path("blog"), caddy_path("blog"), "$CADDYFILE  yours", state_path("blog"), "${home("blog")}/data", log_path("blog")] {
+            assert text.contains(path)
+        }
+        assert text.contains("● blog  running\n") && text.contains("your own site") && text.contains("not used: add")
+        assert !text.contains("\u{1b}")
+        remove(caddy_path("blog"))?
+        assert status_report(Paint { on: false }, "blog")?.contains("${caddy_path("blog")}  missing")
+        assert status_report(Paint { on: true }, "blog")?.contains("\u{1b}[32mrunning\u{1b}[0m")
+    }
+}
+
+test "status shows a pin and a failed deploy" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        let _ = deploy("blog", "", false)?
+        let _ = rollback("blog", "aaaaaaaaaaaa")?
+        Stage.set(TWO, false, true)
+        let _ = try deploy("blog", "", false)
+        let text = status_report(Paint { on: false }, "blog")?
+        assert text.contains("running  pinned") && text.contains("webhooks skip it")
+        assert text.contains("deploy of bbbbbbbbbbbb failed")
+    }
+}

@@ -1,0 +1,5 @@
+# A static site: Caddy serves /site from the image, and nothing runs.
+type: static
+image: cr.example.com/site:latest
+root: /site
+hosts: [www.example.com]

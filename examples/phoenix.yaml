@@ -1,0 +1,21 @@
+# An Elixir release. It has no `hosts`, because its site in the Caddyfile has routes of its own;
+# that site uses `import maek_phoenix`.
+image: cr.example.com/phoenix:latest
+port: 4100
+port_env: PHX_PORT
+memory: 640M
+health_path: /
+env:
+  PHX_HOST: phoenix.example.com
+  S3_ENDPOINT: http://localhost:3900
+  S3_ASSET_HOST: https://phoenix.example.com
+  DB_HOSTNAME: localhost
+  DB_NAME: phoenix
+  # Two copies run for a moment during a deploy, and Erlang refuses two nodes with one name.
+  # This only works if the release's rel/env.sh.eex doesn't set it regardless. There, use:
+  # export RELEASE_DISTRIBUTION="${RELEASE_DISTRIBUTION:-sname}"
+  RELEASE_DISTRIBUTION: none
+  # The release directory is read-only, and a release writes its runtime config on start.
+  RELEASE_TMP: /tmp
+# DB_USERNAME, DB_PASSWORD, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY and SECRET_KEY_BASE.
+env_file: /etc/maek/secrets/phoenix.env

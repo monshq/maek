@@ -1,0 +1,422 @@
+/// Deploying, rolling back, stopping and starting one project.
+namespace maek
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Changed
+    /// The running release and its settings were already right.
+    Unchanged
+    /// A person stopped the project or rolled it back, and this deploy was automatic.
+    Skipped
+}
+
+pub fn load_project(name: str) -> Project needs { std.sys.Fs } fails { Failure } {
+    if !valid_name(name) { fail Failure { message: "'$name' is not a valid project name" } }
+    let path = "$CONFIG/$name.yaml"
+    if !exists(path)? { fail Failure { message: "no project '$name': $path does not exist" } }
+    Project.parse(name, read(path)?)?
+}
+
+pub fn project_names() -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<str> = []
+    for file in names_in(CONFIG)? {
+        if file.ends_with(".yaml") { out.push(file[0..file.len() - 5].clone()) }
+    }
+    out
+}
+
+pub fn load_all() -> Vec<Project> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<Project> = []
+    for name in project_names()? { out.push(load_project(name)?) }
+    check_together(out)?
+    out
+}
+
+/// Reads the environment file only to check it; systemd hands it to the program.
+priv fn check_env_file(p: Project) -> str needs { std.sys.Fs } fails { Failure } {
+    if p.env_file.len() == 0 { return "" }
+    let text = read(p.env_file)?
+    let stat = try { std.sys.Fs.stat(p.env_file)? } catch { e => fail Failure.from_io("checking", e) }
+    if stat.mode & 0o007 != 0 {
+        fail Failure { message: "${p.env_file} is readable by every user; run: chmod 600 ${p.env_file}" }
+    }
+    if p.port > 0 && env_file_names(text).contains(p.port_env) {
+        fail Failure { message: "${p.env_file} must not set ${p.port_env}: Maek sets it for each release" }
+    }
+    text
+}
+
+priv fn has_site(p: Project) -> bool { p.hosts.len() > 0 }
+
+/// A person's own file as it is, or as it will be once Maek writes it.
+priv fn own_file(path: str, generated: str) -> str needs { std.sys.Fs } fails { Failure } {
+    if exists(path)? { read(path)? } else { generated.clone() }
+}
+
+priv fn settings_of(p: Project, release: Release, command: Vec<str>, env_text: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let unit = if p.kind is .App { "${own_file(unit_path(p.name), render_unit(p))?}\n${render_slot(p, release, command, "a")}" } else { "" }
+    let site = if has_site(p) { own_file(site_path(p.name), render_site(p))? } else { "" }
+    let all = "$unit\n${render_caddy(p, release.id, "a")}\n$site\n$env_text"
+    let sum = std.crypto.sha256(all)
+    std.text.join([std.text.show(sum[i]) for i in 0..12], ".")
+}
+
+/// Runs `work` as the only Maek at work on this project.
+priv fn locked<R>(name: str, wait_seconds: i64, work: () -> R fails E) -> R
+    needs { std.sys.Fs, std.sys.Clock } fails { Failure, E } {
+    make_dir("${home(name)}/releases")?
+    let lock = try { std.sys.Fs.lock_path_within(state_path(name), std.time.seconds(wait_seconds))? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut { fail Failure { message: "$name: another maek is working on it" } }
+            fail Failure.from_io("locking", std.sys.IoError { kind, path })
+        }
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    work()?
+}
+
+pub fn deploy(name: str, image: str, automatic: bool) -> Outcome needs { maek.Machine } fails { Failure } {
+    let p = load_project(name)?
+    let _ = load_all()?
+    locked(name, if automatic { 900 } else { 1 }) {
+        let state = State.load(name)?
+        if automatic && state.stopped {
+            say("$name: skipped, a person stopped it")
+            return Outcome.Skipped
+        }
+        if automatic && state.pinned {
+            say("$name: skipped, a person rolled it back to ${state.release}; to take new builds again: maek deploy $name")
+            return Outcome.Skipped
+        }
+        prepare(p)?
+        let wanted = if image.len() > 0 { image.clone() } else { p.image.clone() }
+        let release = fetch_release(p, wanted)?
+        activate(p, release, state, false)?
+    }?
+}
+
+/// Goes back to `id`, or to the last release that worked before this one, and pins the project
+/// there: webhooks skip it until a person deploys.
+pub fn rollback(name: str, id: str) -> Outcome needs { maek.Machine } fails { Failure } {
+    let p = load_project(name)?
+    locked(name, 1) {
+        let state = State.load(name)?
+        let target = if id.len() > 0 { id.clone() } else {
+            state.previous() ?? fail Failure { message: "$name has no earlier release to go back to" }
+        }
+        if !plain(target, "") { fail Failure { message: "'$target' is not a release id" } }
+        prepare(p)?
+        let release = load_release(name, target)?
+        activate(p, release, state, true)?
+    }?
+}
+
+/// Makes the user and directories a project needs. Safe to repeat.
+priv fn prepare(p: Project) needs { maek.Machine } fails { Failure } {
+    let _ = run("chmod", ["755", home(p.name)])?
+    if p.kind is .Static { return }
+    let user = user_name(p.name)
+    if !succeeds("id", ["-u", user.clone()]) {
+        let _ = run("useradd", ["--system", "--user-group", "--no-create-home", "--home-dir", home(p.name), "--shell", "/usr/sbin/nologin", user.clone()])?
+    }
+    // systemd opens the log as root, so the program can't change it. `adm` is who may read logs.
+    let logs = "$LOGS/${p.name}"
+    make_dir(logs)?
+    let _ = run("chown", ["root:adm", logs.clone()])?
+    let _ = run("chmod", ["750", logs])?
+    let _ = run("chown", ["root:$user", home(p.name)])?
+    let _ = run("chmod", ["750", home(p.name)])?
+    if p.data.len() > 0 {
+        let data = "${home(p.name)}/data"
+        make_dir(data)?
+        let _ = run("chown", ["$user:$user", data.clone()])?
+        let _ = run("chmod", ["750", data])?
+    }
+}
+
+priv fn is_active(unit: str) -> bool needs { std.sys.Process } { succeeds("systemctl", ["is-active", "--quiet", unit.clone()]) }
+
+/// Switches to `release`. If anything fails before traffic has moved, the old release keeps
+/// running, or runs again, and the failure is recorded. `pin` marks a rollback.
+priv fn activate(p: Project, release: Release, state: State, pin: bool) -> Outcome needs { maek.Machine } fails { Failure } {
+    let env_text = check_env_file(p)?
+    let command = if p.kind is .App { resolve_command(p, release)? } else { [] }
+    let settings = settings_of(p, release, command, env_text)?
+    for warning in unapplied(p, state)? { say("${p.name}: $warning") }
+    let running = p.kind is .Static || (state.slot.len() > 0 && is_active(unit_name(p.name, state.slot)))
+    if state.release == release.id && state.settings == settings && running && !state.stopped {
+        say("${p.name}: release ${release.id} is already running, nothing to do")
+        if state.pinned != pin {
+            let kept = state.clone()
+            kept.pinned = pin
+            kept.save(p.name)?
+        }
+        return .Unchanged
+    }
+
+    let next = state.clone()
+    let seed = state.seed.clone() ?? Seed { memory: p.memory.clone(), hosts: p.hosts.clone() }
+    if !exists(unit_path(p.name))? { seed.memory = p.memory.clone() }
+    if !exists(site_path(p.name))? { seed.hosts = p.hosts.clone() }
+    let slot = if p.kind is .Static { "" } else { other_slot(state.slot) }
+    let event = Event { at: now_seconds(), action: if pin { "rollback" } else { "deploy" }, release: release.id.clone(), image: release.image.clone(), ok: true }
+    let switched = if p.kind is .Static { try switch_caddy(p, release.id, slot) } else { try switch_app(p, release, command, state, slot) }
+    if switched is .Err(e) {
+        event.ok = false
+        event.detail = e.message.clone()
+        next.record(event)
+        next.save(p.name)?
+        fail Failure { message: e.message.clone() }
+    }
+    next.release = release.id.clone()
+    next.slot = slot.clone()
+    next.settings = settings
+    next.seed = .Some(seed)
+    next.stopped = false
+    next.pinned = pin
+    next.record(event)
+    next.save(p.name)?
+
+    if p.kind is .App {
+        let _ = run("systemctl", ["enable", "--quiet", unit_name(p.name, slot)])?
+        if state.slot.len() > 0 { retire(p.name, state.slot)? }
+    }
+    say("${p.name}: release ${release.id} is live")
+    prune(p, next)?
+    .Changed
+}
+
+priv fn switch_app(p: Project, release: Release, command: Vec<str>, state: State, slot: str) needs { maek.Machine } fails { Failure } {
+    let unit = unit_name(p.name, slot)
+    let old = if state.slot.len() > 0 && is_active(unit_name(p.name, state.slot)) { unit_name(p.name, state.slot) } else { "" }
+    if !exists(unit_path(p.name))? { write_readable(unit_path(p.name), render_unit(p))? }
+    make_dir(slot_dir(p.name, slot))?
+    write(slot_path(p.name, slot), render_slot(p, release, command, slot))?
+    let _ = run("systemctl", ["daemon-reload"])?
+    if p.strategy is .Restart && old.len() > 0 {
+        say("${p.name}: stopping the old release")
+        let _ = run("systemctl", ["stop", old.clone()])?
+    }
+    let started = try start_new(p, release, slot, unit)
+    if started is .Err(e) {
+        say("${p.name}: release ${release.id} failed, keeping the old one")
+        clean_up(try retire(p.name, slot))
+        if p.strategy is .Restart && old.len() > 0 {
+            if (try run("systemctl", ["start", old])) is .Err(worse) {
+                fail Failure { message: "${e.message}\nthe old release did not start again either: ${worse.message}" }
+            }
+        }
+        fail Failure { message: e.message.clone() }
+    }
+}
+
+priv fn start_new(p: Project, release: Release, slot: str, unit: str) needs { maek.Machine } fails { Failure } {
+    say("${p.name}: starting release ${release.id} in slot $slot")
+    let log_start = size_of(log_path(p.name))
+    let _ = run("systemctl", ["restart", unit.clone()])?
+    if (try wait_healthy(p, slot, unit)) is .Err(e) {
+        fail Failure { message: "${e.message}\n--- last log lines ---\n${last_words(p.name, unit, log_start)}" }
+    }
+    if p.port > 0 { switch_caddy(p, release.id, slot)? }
+}
+
+/// What was logged since `start`, or when that's nothing, what systemd says about the unit.
+priv fn last_words(name: str, unit: str, start: u64) -> str needs { maek.Machine } {
+    let path = log_path(name)
+    let size = size_of(path)
+    // A log shorter than before was rotated. Only the end is read, however much there is.
+    let from = std.num.max(if size < start { 0 } else { start }, size.saturating_sub(16_384))
+    let lines = (run("tail", ["--bytes", "+${from + 1}", path]) ?? "").lines()
+    if size > from {
+        return std.text.join([lines[i].clone() for i in lines.len().saturating_sub(20)..lines.len()], "\n")
+    }
+    run("journalctl", ["--unit", unit.clone(), "--lines", "20", "--no-pager", "--output", "cat"]) ?? ""
+}
+
+/// Waits until the program answers, or for one without a port, until it has run for five seconds.
+priv fn wait_healthy(p: Project, slot: str, unit: str) needs { maek.Machine } fails { Failure } {
+    let url = "http://127.0.0.1:${slot_port(p, slot)}${p.health_path}"
+    let steady: u64 = 0
+    for _ in 0..p.health_timeout {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let shown = run("systemctl", ["show", "--property=ActiveState,NRestarts", unit.clone()])?
+        let restarts: u64 = 0
+        for line in shown.lines() {
+            if line.starts_with("NRestarts=") { restarts = std.num.parse_u64(line[10..line.len()]) ?? 0 }
+        }
+        if restarts >= 3 { fail Failure { message: "${p.name}: the program keeps exiting" } }
+        if !shown.contains("ActiveState=active") {
+            steady = 0
+            continue
+        }
+        if p.port == 0 {
+            steady += 1
+            if steady >= 5 && restarts == 0 { return }
+        } else {
+            let ask: Vec<str> = ["--silent", "--show-error", "--output", "/dev/null", "--max-time", "5"]
+            // Without a health path, any answer at all means the program is listening.
+            if p.health_path.len() > 0 { ask.push("--fail") }
+            if p.hosts.get_view(0) is .Some(host) {
+                ask.push("--header")
+                ask.push("Host: $host")
+            }
+            ask.push("--header")
+            ask.push("X-Forwarded-Proto: https")
+            ask.push(url.clone())
+            if succeeds("curl", ask) { return }
+        }
+    }
+    fail Failure { message: "${p.name}: not healthy after ${p.health_timeout} seconds" }
+}
+
+/// Points Caddy at the new release, and puts the old file back if Caddy refuses it.
+priv fn switch_caddy(p: Project, release_id: str, slot: str) needs { maek.Machine } fails { Failure } {
+    let path = caddy_path(p.name)
+    let before: Option<str> = if exists(path)? { .Some(read(path)?) } else { .None }
+    let new_site = has_site(p) && !exists(site_path(p.name))?
+    make_dir(CADDY)?
+    make_dir(SITES)?
+    let applied = try {
+        write_readable(path, render_caddy(p, release_id, slot))?
+        if new_site { write_readable(site_path(p.name), render_site(p))? }
+        apply_caddy()?
+    }
+    if applied is .Err(e) {
+        // A site whose snippet is gone would break Caddy for every other site too.
+        if new_site { clean_up(try remove(site_path(p.name))) }
+        match before {
+            .Some(text) => clean_up(try write_readable(path, text))
+            .None => clean_up(try remove(path))
+        }
+        clean_up(try reload_caddy())
+        fail Failure { message: "Caddy refused the new config: ${e.message}" }
+    }
+}
+
+/// Writes a file that people and Caddy's own user may read.
+priv fn write_readable(path: str, text: str) needs { maek.Machine } fails { Failure } {
+    write(path, text)?
+    let _ = run("chmod", ["644", path.clone()])?
+}
+
+priv fn apply_caddy() needs { std.sys.Process } fails { Failure } {
+    let _ = run("caddy", ["validate", "--adapter", "caddyfile", "--config", "/etc/caddy/Caddyfile"])?
+    reload_caddy()?
+}
+
+priv fn reload_caddy() needs { std.sys.Process } fails { Failure } { let _ = run("systemctl", ["reload", "caddy"])? }
+
+/// Stops a slot for good and removes what Maek wrote for it.
+priv fn retire(name: str, slot: str) needs { maek.Machine } fails { Failure } {
+    let unit = unit_name(name, slot)
+    if !exists(slot_path(name, slot))? { return }
+    let _ = run("systemctl", ["disable", "--quiet", "--now", unit.clone()])?
+    remove(slot_path(name, slot))?
+    let _ = run("systemctl", ["daemon-reload"])?
+    let _ = succeeds("systemctl", ["reset-failed", unit])
+}
+
+/// Deletes old releases. The running one and the one a rollback would pick always stay.
+priv fn prune(p: Project, state: State) needs { maek.Machine } fails { Failure } {
+    let previous = state.previous() ?? ""
+    let kept: u64 = 2
+    for r in releases_of(p.name)? {
+        if r.id == state.release || r.id == previous { continue }
+        if kept < p.keep {
+            kept += 1
+            continue
+        }
+        remove(release_dir(p.name, r.id))?
+        let _ = succeeds("podman", ["rmi", r.id.clone()])
+    }
+}
+
+pub fn stop(name: str) needs { maek.Machine } fails { Failure } {
+    locked(name, 1) {
+        let state = State.load(name)?
+        if state.slot.len() == 0 { fail Failure { message: "$name is not running under systemd" } }
+        let _ = run("systemctl", ["disable", "--quiet", "--now", unit_name(name, state.slot)])?
+        state.stopped = true
+        state.save(name)?
+    }?
+}
+
+pub fn start(name: str) needs { maek.Machine } fails { Failure } {
+    locked(name, 1) {
+        let state = State.load(name)?
+        if state.slot.len() == 0 { fail Failure { message: "$name has never been deployed; run: maek deploy $name" } }
+        let _ = run("systemctl", ["enable", "--quiet", "--now", unit_name(name, state.slot)])?
+        state.stopped = false
+        state.save(name)?
+    }?
+}
+
+/// Settings in the project file that changed after they were copied into a person's own files, and
+/// that those files don't have.
+pub fn unapplied(p: Project, state: State) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<str> = []
+    let .Some(seed) = state.seed.clone() else { return out }
+    let unit = unit_path(p.name)
+    if p.kind is .App && seed.memory != p.memory && exists(unit)? {
+        let limits: Vec<str> = [line.trim() for line in read(unit)?.lines() if line.trim().starts_with("MemoryMax=")]
+        let wanted: Vec<str> = if p.memory.len() > 0 { ["MemoryMax=${p.memory}"] } else { [] }
+        if limits != wanted { out.push("`memory` changed, but $unit is yours: edit it there, or run: maek reset-config ${p.name}") }
+    }
+    let site = site_path(p.name)
+    if seed.hosts != p.hosts && exists(site)? {
+        let text = read(site)?
+        let missing = p.hosts.len() == 0
+        for host in p.hosts { if !text.contains(host) { missing = true } }
+        for host in seed.hosts { if !p.hosts.contains(host) && text.contains(host) { missing = true } }
+        if missing { out.push("`hosts` changed, but $site is yours: edit it there, or run: maek reset-config ${p.name}") }
+    }
+    out
+}
+
+/// Writes a project's own files again from its project file, and keeps the old ones beside them.
+pub fn reset_config(name: str) needs { maek.Machine } fails { Failure } {
+    let p = load_project(name)?
+    let _ = load_all()?
+    locked(name, 1) {
+        let state = State.load(name)?
+        if state.release.len() == 0 { fail Failure { message: "$name has never been deployed, so it has no files to reset" } }
+        if p.kind is .App {
+            let _ = replace_own(unit_path(name), render_unit(p))?
+            let _ = run("systemctl", ["daemon-reload"])?
+        }
+        let site = site_path(name)
+        make_dir(SITES)?
+        let before: Option<str> = if exists(site)? { .Some(read(site)?) } else { .None }
+        if replace_own(site, if has_site(p) { render_site(p) } else { "" })? {
+            if (try apply_caddy()) is .Err(e) {
+                match before {
+                    .Some(text) => clean_up(try write_readable(site, text))
+                    .None => clean_up(try remove(site))
+                }
+                clean_up(try reload_caddy())
+                fail Failure { message: "Caddy refused the new site, so the old one is back: ${e.message}" }
+            }
+        }
+        state.seed = .Some(Seed { memory: p.memory.clone(), hosts: p.hosts.clone() })
+        state.save(name)?
+        if p.kind is .App { say("$name: to run with the new unit: maek deploy $name") }
+    }?
+}
+
+/// Replaces one file, or removes it when there is nothing to write. Returns whether it changed.
+priv fn replace_own(path: str, text: str) -> bool needs { maek.Machine } fails { Failure } {
+    let there = exists(path)?
+    let old = if there { read(path)? } else { "" }
+    if old == text { return false }
+    if there {
+        // Neither systemd nor Caddy's import reads a file with this ending.
+        let backup = "$path.before-${now_seconds()}"
+        write_readable(backup, old)?
+        say("the old $path is now $backup")
+    }
+    if text.len() > 0 {
+        write_readable(path, text)?
+        say("wrote $path")
+    } else { remove(path)? }
+    true
+}

@@ -1,0 +1,204 @@
+/// `maek status`: what runs, and every file that has a say in it.
+namespace maek
+
+const CADDYFILE: str = "/etc/caddy/Caddyfile"
+const DAY: u64 = 86_400
+
+/// Colors for a terminal, or nothing at all when the output goes elsewhere.
+@derive(Copy)
+pub struct Paint { pub on: bool }
+
+priv fn Paint.with(p: Paint, code: str, text: str) -> str { if p.on { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() } }
+priv fn Paint.bold(p: Paint, text: str) -> str { p.with("1", text) }
+priv fn Paint.dim(p: Paint, text: str) -> str { p.with("2", text) }
+priv fn Paint.green(p: Paint, text: str) -> str { p.with("32", text) }
+priv fn Paint.yellow(p: Paint, text: str) -> str { p.with("33", text) }
+priv fn Paint.red(p: Paint, text: str) -> str { p.with("1;31", text) }
+priv fn Paint.cyan(p: Paint, text: str) -> str { p.with("36", text) }
+
+pub fn Paint.for_stdout() -> Paint needs { std.sys.Env, std.sys.Stdio } {
+    let refused = (std.sys.Env.var("NO_COLOR") ?? "").len() > 0 || (std.sys.Env.var("TERM") ?? "") == "dumb"
+    Paint { on: !refused && std.sys.Stdio.is_tty(1) }
+}
+
+/// What systemd says about a unit.
+pub struct Health {
+    pub active: str = "inactive"
+    pub restarts: u64 = 0
+    pub memory: u64 = 0
+    pub memory_max: u64 = 0
+    pub since: u64 = 0
+}
+
+/// Reads `systemctl show` output. A value systemd doesn't know, such as `[not set]`, stays `0`.
+pub fn Health.parse(text: str) -> Health {
+    let h = Health {}
+    for line in text.lines() {
+        let at = line.find("=") ?? continue
+        let value = line[at + 1..line.len()].trim()
+        match line[0..at].clone() {
+            "ActiveState" => h.active = value.clone()
+            "NRestarts" => h.restarts = std.num.parse_u64(value) ?? 0
+            "MemoryMax" => h.memory_max = std.num.parse_u64(value) ?? 0
+            "MemoryCurrent" => h.memory = std.num.parse_u64(value) ?? 0
+            "ActiveEnterTimestamp" => {
+                if value.starts_with("@") { h.since = std.num.parse_u64(value[1..value.len()].clone()) ?? 0 }
+            }
+            _ => ()
+        }
+    }
+    h
+}
+
+priv fn health_of(unit: str) -> Health needs { std.sys.Process } fails { Failure } {
+    Health.parse(run("systemctl", ["show", "--timestamp=unix", "--property=ActiveState,NRestarts,MemoryCurrent,MemoryMax,ActiveEnterTimestamp", unit.clone()])?)
+}
+
+pub fn pad(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+pub fn stamp(seconds: u64) -> str {
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: seconds.to_i64() * 1_000_000_000 })
+    if text.len() < 16 { return text }
+    "${text[0..10]} ${text[11..16]}"
+}
+
+/// A length of time in its two largest units: `3d 4h`, `5m 2s`.
+pub fn span(seconds: u64) -> str {
+    if seconds >= DAY { return "${seconds / DAY}d ${seconds % DAY / 3600}h" }
+    if seconds >= 3600 { return "${seconds / 3600}h ${seconds % 3600 / 60}m" }
+    if seconds >= 60 { return "${seconds / 60}m ${seconds % 60}s" }
+    "${seconds}s"
+}
+
+priv fn row(paint: Paint, label: str, text: str) -> str { "  ${paint.dim(pad(label, 11))}$text\n" }
+
+/// One file. A `needed` file that is missing is a problem; any other is left out.
+priv fn file(paint: Paint, label: str, path: str, note: str, needed: bool) -> str needs { std.sys.Fs } fails { Failure } {
+    let there = exists(path)?
+    if !there && !needed { return "" }
+    let extra = if there { if note.len() > 0 { paint.dim("  $note") } else { "" } } else { "  ${paint.red("missing")}" }
+    "    ${paint.dim(pad(label, 12))}${paint.cyan(path)}$extra\n"
+}
+
+/// The note for a file with secrets in it.
+priv fn secret_note(paint: Paint, path: str) -> str needs { std.sys.Fs } {
+    let mode = (try std.sys.Fs.stat(path)).ok()
+    if mode is .Some(stat) && stat.mode & 0o007 != 0 { return paint.red("every user can read it; run: chmod 600 $path") }
+    "root only"
+}
+
+/// Whether the main Caddyfile has a site of its own that imports this project's snippet.
+priv fn has_own_site(caddyfile: str, name: str) -> bool {
+    for line in caddyfile.lines() { if line.trim() == "import maek_$name" { return true } }
+    false
+}
+
+priv fn show_project(paint: Paint, p: Project, caddyfile: str) -> str needs { maek.Machine } fails { Failure } {
+    let state = State.load(p.name)?
+    let is_app = p.kind is .App
+    let unit = unit_name(p.name, state.slot)
+    let deployed = state.release.len() > 0
+    let health = if is_app && deployed { health_of(unit)? } else { Health {} }
+    let own_site = has_own_site(caddyfile, p.name)
+
+    let (dot, word) = if !deployed { (paint.dim("○"), paint.dim("not deployed")) }
+        else if state.stopped { (paint.yellow("○"), paint.yellow("stopped")) }
+        else if !is_app { (paint.green("●"), paint.green("served by Caddy")) }
+        else if health.active == "active" { (paint.green("●"), paint.green("running")) }
+        else { (paint.red("●"), paint.red(health.active)) }
+    let out = "$dot ${paint.bold(p.name)}  $word"
+    if state.pinned { out.push("  ${paint.yellow("pinned")}") }
+    out.push("\n")
+
+    let now = now_seconds()
+    if deployed {
+        let release = load_release(p.name, state.release)?
+        let at: u64 = 0
+        for e in state.history { if e.ok && e.release == state.release { at = e.at } }
+        out.push(row(paint, "release", "${paint.bold(state.release)}  ${paint.dim("deployed ${span(now.saturating_sub(at))} ago, ${stamp(at)} UTC")}"))
+        out.push(row(paint, "image", release.image))
+    } else {
+        out.push(row(paint, "image", p.image))
+    }
+    if state.pinned { out.push(row(paint, "pinned", "webhooks skip it until: maek deploy ${p.name}")) }
+    if p.port > 0 && deployed { out.push(row(paint, "address", "127.0.0.1:${slot_port(p, state.slot)}")) }
+    for host in p.hosts { out.push(row(paint, "host", host)) }
+    if own_site { out.push(row(paint, "host", "your own site in $CADDYFILE")) }
+    if health.active == "active" {
+        out.push(row(paint, "uptime", span(now.saturating_sub(health.since))))
+        let limit = if health.memory_max > 0 { " of ${health.memory_max / 1_048_576}M" } else { "" }
+        let used = if health.memory == 0 { "unknown" } else if health.memory < 1_048_576 { "under 1M" } else { "${health.memory / 1_048_576}M" }
+        out.push(row(paint, "memory", "$used$limit"))
+        if health.restarts > 0 { out.push(row(paint, "restarts", paint.yellow("${health.restarts} since the deploy"))) }
+    }
+    if state.history.get_view(state.history.len().saturating_sub(1)) is .Some(last) {
+        if !last.ok {
+            let why = last.detail.lines().get(0) ?? ""
+            out.push(row(paint, "last try", "${paint.red("${last.action} of ${last.release} failed")}  $why ${paint.dim("(${stamp(last.at)} UTC)")}"))
+        }
+    }
+
+    for warning in unapplied(p, state)? { out.push(row(paint, "warning", paint.yellow(warning))) }
+
+    out.push("  ${paint.dim("files")}\n")
+    out.push(file(paint, "project", "$CONFIG/${p.name}.yaml", "edit this, then: maek deploy ${p.name}", true)?)
+    if p.env_file.len() > 0 { out.push(file(paint, "secrets", p.env_file, secret_note(paint, p.env_file), true)?) }
+    if is_app && deployed {
+        out.push(file(paint, "systemd", unit_path(p.name), "yours to edit", true)?)
+        out.push(file(paint, "", slot_path(p.name, state.slot), "written by maek", true)?)
+    }
+    if deployed && p.hosts.len() > 0 {
+        let note = if caddyfile.contains("import $SITES/") { "yours to edit" } else { paint.red("not used: add `import $SITES/*.caddy` to $CADDYFILE") }
+        out.push(file(paint, "caddy", site_path(p.name), note, true)?)
+    }
+    if deployed && (!is_app || p.port > 0) { out.push(file(paint, if p.hosts.len() > 0 { "" } else { "caddy" }, caddy_path(p.name), "written by maek", true)?) }
+    if own_site { out.push(file(paint, "caddy site", CADDYFILE, "yours", true)?) }
+    if deployed { out.push(file(paint, "release", release_dir(p.name, state.release), "read-only", true)?) }
+    if p.data.len() > 0 { out.push(file(paint, "data", "${home(p.name)}/data", "back this up", deployed)?) }
+    out.push(file(paint, "state", state_path(p.name), "written by maek", deployed)?)
+    if is_app && deployed {
+        out.push(file(paint, "log", log_path(p.name), "or: maek logs ${p.name} -f", true)?)
+        out.push("    ${paint.dim(pad("restarts", 12))}journalctl -u 'maek-${p.name}@*'\n")
+    }
+    out
+}
+
+/// Files that every project shares.
+priv fn show_shared(paint: Paint) -> str needs { maek.Machine } fails { Failure } {
+    let hook = health_of("maek-webhook.service")?.active
+    let path = health_of("maek-work.path")?.active
+    let word = if hook == "active" && path == "active" { paint.green("listening") } else { paint.red("not working: maek-webhook is $hook, maek-work.path is $path") }
+    let token = if exists("/etc/maek/webhook.env")? { "token file present" } else { "open, no token" }
+    let out = "${paint.bold("shared")}\n"
+    out.push(row(paint, "webhook", "$word  ${paint.dim(token)}"))
+    out.push("  ${paint.dim("files")}\n")
+    out.push(file(paint, "caddy", CADDYFILE, "imports $CADDY/ and $SITES/", true)?)
+    out.push(file(paint, "webhook", "$UNITS/maek-webhook.service", "", true)?)
+    out.push(file(paint, "token", "/etc/maek/webhook.env", secret_note(paint, "/etc/maek/webhook.env"), false)?)
+    out.push(file(paint, "deploys", "$UNITS/maek-work.path", "starts maek-work.service", true)?)
+    out.push(file(paint, "", "$UNITS/maek-work.service", "its log: journalctl -u maek-work", true)?)
+    out.push(file(paint, "registry", REGISTRY_AUTH, secret_note(paint, REGISTRY_AUTH), false)?)
+    out.push(file(paint, "user", "/etc/sysusers.d/maek.conf", "", true)?)
+    out.push(file(paint, "queue", "/etc/tmpfiles.d/maek.conf", "", true)?)
+    out.push("  ${paint.dim("logs")}\n")
+    out.push(file(paint, "projects", LOGS, "one directory for each project", false)?)
+    out.push(file(paint, "logrotate", "/etc/logrotate.d/maek", "rotates them; yours to edit", true)?)
+    out.push(file(paint, "journal", "/var/log/journal", "maek's own log, and starts and crashes", false)?)
+    out
+}
+
+/// The whole report, or one project's part of it.
+pub fn status_report(paint: Paint, only: str) -> str needs { maek.Machine } fails { Failure } {
+    let caddyfile = if exists(CADDYFILE)? { read(CADDYFILE)? } else { "" }
+    if only.len() > 0 { return show_project(paint, load_project(only)?, caddyfile)? }
+    let out = ""
+    let all = load_all()?
+    if all.len() == 0 { out.push("No projects yet. Add one as $CONFIG/<name>.yaml\n\n") }
+    for p in all { out.push("${show_project(paint, p, caddyfile)?}\n") }
+    out.push(show_shared(paint)?)
+    out
+}

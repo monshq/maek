@@ -1,0 +1,241 @@
+/// A project file: `/etc/maek/projects/<name>.yaml`. The file's name is the project's name.
+namespace maek
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// A long-running program under systemd.
+    App
+    /// Files that Caddy serves. Nothing runs.
+    Static
+}
+
+@derive(Copy, Eq, Show)
+pub enum Strategy {
+    /// Start the new release beside the old one, move traffic, then stop the old one.
+    BlueGreen
+    /// Stop the old release, then start the new one. Never runs two copies.
+    Restart
+}
+
+@derive(Eq, Show)
+pub struct EnvVar {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct Project {
+    pub name: str
+    pub kind: Kind
+    pub image: str
+    pub hosts: Vec<str>
+    /// The first of the two ports the project uses, `port` and `port + 1`. `0` for a worker.
+    pub port: u64
+    pub port_env: str
+    pub command: Vec<str>
+    pub env: Vec<EnvVar>
+    pub env_file: str
+    pub memory: str
+    /// Where the image expects its persistent files; Maek mounts the project's `data` there.
+    pub data: str
+    /// For a static project, the directory in the image to serve.
+    pub root: str
+    pub strategy: Strategy
+    pub health_path: str
+    pub health_timeout: u64
+    /// How many releases stay on disk, the running one included.
+    pub keep: u64
+}
+
+const KEYS: [str; 15] = [
+    "type", "image", "hosts", "port", "port_env", "command", "env", "env_file"
+    "memory", "data", "root", "strategy", "health_path", "health_timeout", "keep"
+]
+
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Project names become unit names, user names and paths, so they stay plain. 26 characters leave
+/// room for the `maek-` prefix within Linux's limit of 32 for a user name.
+pub fn valid_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 26 || !is_lower(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(is_lower(c) || is_digit(c) || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn valid_env_name(name: str) -> bool {
+    if name.len() == 0 || is_digit(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(is_lower(c) || is_digit(c) || (c >= 'A' && c <= 'Z') || c == '_') { return false }
+    }
+    true
+}
+
+/// Whether `text` is made only of letters, digits and the characters in `extra`.
+pub fn plain(text: str, extra: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let known = is_lower(c) || is_digit(c) || (c >= 'A' && c <= 'Z')
+        if !known && !extra.contains(text[i..i + 1]) { return false }
+    }
+    true
+}
+
+priv fn valid_path(path: str) -> bool {
+    path.starts_with("/") && plain(path, "/._-") && !"$path/".contains("/../")
+}
+
+priv fn valid_memory(text: str) -> bool {
+    if text.len() < 2 { return false }
+    let unit = text.byte(text.len() - 1)
+    if unit != 'K' && unit != 'M' && unit != 'G' { return false }
+    for i in 0..text.len() - 1 {
+        if !is_digit(text.byte(i)) { return false }
+    }
+    text.byte(0) != '0'
+}
+
+priv fn bad(name: str, what: str) -> Failure { Failure { message: "$name.yaml: $what" } }
+
+priv fn text_of(doc: yaml.Doc, name: str, map: yaml.NodeId, key: str, fallback: str) -> str fails { Failure } {
+    let .Some(id) = doc.get(map, key) else { return fallback.clone() }
+    if !(doc.kind(id) is .Scalar) { fail bad(name, "$key must be a single value") }
+    doc.as_str(id) ?? fail bad(name, "$key must be text")
+}
+
+priv fn number_of(doc: yaml.Doc, name: str, map: yaml.NodeId, key: str, fallback: u64) -> u64 fails { Failure } {
+    let .Some(id) = doc.get(map, key) else { return fallback }
+    doc.as_u64(id) ?? fail bad(name, "$key must be a whole number")
+}
+
+priv fn list_of(doc: yaml.Doc, name: str, map: yaml.NodeId, key: str) -> Vec<str> fails { Failure } {
+    let out: Vec<str> = []
+    let .Some(id) = doc.get(map, key) else { return out }
+    if !(doc.kind(id) is .Seq) { fail bad(name, "$key must be a list") }
+    for i in 0..doc.child_count(id) {
+        let .Some(item) = doc.at(id, i) else { break }
+        if !(doc.kind(item) is .Scalar) { fail bad(name, "$key must be a list of text") }
+        out.push(doc.as_str(item) ?? fail bad(name, "$key must be a list of text"))
+    }
+    out
+}
+
+/// Reads one project file. Unknown keys are refused, so a typo can't be silently ignored.
+pub fn Project.parse(name: str, text: str) -> Project fails { Failure } {
+    if !valid_name(name) {
+        fail Failure { message: "'$name' is not a valid project name: use up to 26 of a-z, 0-9, _ and -, starting with a letter" }
+    }
+    let options = yaml.Options { allow_duplicate_keys: false, validate_aliases: true, ..yaml.Options.default() }
+    let doc = try { yaml.Doc.parse_with(text, options)? } catch { yaml.Error { .. } => fail bad(name, "not valid YAML") }
+    let map = doc.root_id() ?? fail bad(name, "the file is empty")
+    if !(doc.kind(map) is .Map) { fail bad(name, "expected `key: value` lines") }
+
+    let key = doc.first_child(map)
+    while key is .Some(id) {
+        let word = doc.as_str(id) ?? fail bad(name, "every key must be text")
+        let known = false
+        for k in KEYS { if k == word { known = true } }
+        if !known { fail bad(name, "unknown key '$word'") }
+        let .Some(value) = doc.next_sibling(id) else { break }
+        key = doc.next_child(map, value)
+    }
+
+    let kind: Kind = match text_of(doc, name, map, "type", "app")? {
+        "app" => .App
+        "static" => .Static
+        other => fail bad(name, "type must be app or static, not '$other'")
+    }
+    let strategy: Strategy = match text_of(doc, name, map, "strategy", "blue_green")? {
+        "blue_green" => .BlueGreen
+        "restart" => .Restart
+        other => fail bad(name, "strategy must be blue_green or restart, not '$other'")
+    }
+    let env: Vec<EnvVar> = []
+    if doc.get(map, "env") is .Some(vars) {
+        if !(doc.kind(vars) is .Map) { fail bad(name, "env must be `NAME: value` lines") }
+        let at = doc.first_child(vars)
+        while at is .Some(id) {
+            let var = doc.as_str(id) ?? ""
+            if !valid_env_name(var) { fail bad(name, "'$var' is not a valid variable name") }
+            let .Some(value) = doc.next_sibling(id) else { break }
+            if !(doc.kind(value) is .Scalar) { fail bad(name, "env $var must be a single value") }
+            env.push(EnvVar { name: var, value: doc.as_str(value) ?? "" })
+            at = doc.next_child(vars, value)
+        }
+    }
+
+    let project = Project {
+        name: name.clone()
+        kind
+        image: text_of(doc, name, map, "image", "")?
+        hosts: list_of(doc, name, map, "hosts")?
+        port: number_of(doc, name, map, "port", 0)?
+        port_env: text_of(doc, name, map, "port_env", "PORT")?
+        command: list_of(doc, name, map, "command")?
+        env
+        env_file: text_of(doc, name, map, "env_file", "")?
+        memory: text_of(doc, name, map, "memory", "")?
+        data: text_of(doc, name, map, "data", "")?
+        root: text_of(doc, name, map, "root", "")?
+        strategy
+        health_path: text_of(doc, name, map, "health_path", "")?
+        health_timeout: number_of(doc, name, map, "health_timeout", 60)?
+        keep: number_of(doc, name, map, "keep", 5)?
+    }
+    project.check()?
+    project
+}
+
+priv fn Project.check(p: Project) fails { Failure } {
+    let name = p.name
+    if p.image.len() == 0 { fail bad(name, "image is required") }
+    if p.image.starts_with("-") || !plain(p.image, "./:_-@") { fail bad(name, "image has characters an image name can't have") }
+    for host in p.hosts {
+        if host.len() == 0 || !plain(host, ".-*:") { fail bad(name, "'$host' is not a valid host") }
+    }
+    if p.keep < 2 { fail bad(name, "keep must be at least 2, or there is nothing to roll back to") }
+    if p.kind is .Static {
+        if !valid_path(p.root) { fail bad(name, "a static project needs root, the absolute directory in the image to serve") }
+        return
+    }
+    if p.root.len() > 0 { fail bad(name, "root is only for static projects") }
+    if p.port == 0 {
+        if p.hosts.len() > 0 { fail bad(name, "hosts needs a port") }
+        if p.health_path.len() > 0 { fail bad(name, "health_path needs a port") }
+        if p.strategy is .BlueGreen { fail bad(name, "a project without a port must use strategy: restart") }
+    } else if p.port < 1024 || p.port > 65534 {
+        fail bad(name, "port must be between 1024 and 65534")
+    }
+    if !valid_env_name(p.port_env) { fail bad(name, "port_env is not a valid variable name") }
+    for v in p.env {
+        if v.name == p.port_env && p.port > 0 { fail bad(name, "env must not set ${v.name}: Maek sets it for each release") }
+    }
+    if p.env_file.len() > 0 && !valid_path(p.env_file) { fail bad(name, "env_file must be a plain absolute path") }
+    if p.data.len() > 0 && (!valid_path(p.data) || p.data == "/") { fail bad(name, "data must be a plain absolute path in the image") }
+    if p.memory.len() > 0 && !valid_memory(p.memory) { fail bad(name, "memory must look like 256M or 1G") }
+    if p.health_path.len() > 0 && (!p.health_path.starts_with("/") || !plain(p.health_path, "/._-?=&")) {
+        fail bad(name, "health_path must be a plain path starting with /")
+    }
+    if p.health_timeout == 0 || p.health_timeout > 900 { fail bad(name, "health_timeout must be 1 to 900 seconds") }
+}
+
+/// Finds two projects that would fight over a port or a host.
+pub fn check_together(projects: Vec<Project>) fails { Failure } {
+    for i in 0..projects.len() {
+        for j in i + 1..projects.len() {
+            let a = projects.get_view(i) ?? return
+            let b = projects.get_view(j) ?? return
+            if a.port > 0 && b.port > 0 && a.port <= b.port + 1 && b.port <= a.port + 1 {
+                fail Failure { message: "${a.name} and ${b.name} overlap: each project uses port and port + 1" }
+            }
+            for host in a.hosts {
+                if b.hosts.contains(host) { fail Failure { message: "${a.name} and ${b.name} both use host $host" } }
+            }
+        }
+    }
+}

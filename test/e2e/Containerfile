@@ -1,0 +1,9 @@
+# A small copy of the server: Ubuntu 24.04 with systemd, Podman and Caddy from its own archive.
+FROM docker.io/library/ubuntu:24.04
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
+      systemd systemd-sysv dbus podman crun caddy curl ca-certificates iproute2 logrotate fuse-overlayfs >/dev/null \
+ && systemctl mask systemd-resolved.service systemd-networkd.service systemd-logind.service getty.target console-getty.service \
+ && printf '[[registry]]\nlocation = "maek-e2e-registry:5000"\ninsecure = true\n' > /etc/containers/registries.conf.d/e2e.conf \
+ && printf '[storage]\ndriver = "vfs"\nrunroot = "/run/containers/storage"\ngraphroot = "/var/lib/containers/storage"\n' > /etc/containers/storage.conf
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

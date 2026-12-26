@@ -1,0 +1,60 @@
+namespace maek
+
+fn sample_release() -> Release {
+    Release {
+        id: "abc123abc123"
+        image: "r/app:latest"
+        digest: "sha256:abc"
+        created: 1
+        command: ["/app/bin/server", "start"]
+        env: ["PATH=/usr/bin:/bin", "PORT=80"]
+        workdir: "/app"
+    }
+}
+
+test "quoting keeps systemd from expanding values" {
+    assert quote("a b", false) == "\"a b\""
+    assert quote("50% \"x\" \\", false) == "\"50%% \\\"x\\\" \\\\\""
+    assert quote("$$HOME", true) == "\"$$$$HOME\""
+    assert quote("$$HOME", false) == "\"$$HOME\""
+    assert quote("a\nExecStartPre=/bin/evil", false) == "\"a\\x0aExecStartPre=/bin/evil\""
+}
+
+test "the unit is shared and the slot file runs the release" {
+    let p = Project.parse("blog", """
+        image: r/app:latest
+        port: 4000
+        env: {MODE: "a b"}
+        env_file: /etc/maek/secrets/blog.env
+        memory: 256M
+        data: /app/data
+        """)?
+    let r = sample_release()
+    let unit = render_unit(p)
+    let slot = render_slot(p, r, r.command, "b")
+    assert unit.contains("\nUser=maek-blog\n")
+    assert !unit.contains("4001") && !unit.contains("abc123abc123")
+    assert slot.contains("\nRootDirectory=/srv/projects/blog/releases/abc123abc123/rootfs\n")
+    assert slot.contains("\nBindPaths=/srv/projects/blog/data:/app/data\n")
+    assert slot.contains("\nEnvironment=\"MODE=a b\"\n")
+    assert slot.contains("\nExecStart=\nExecStart=\"/app/bin/server\" \"start\"\n")
+    assert unit.contains("\nMemoryMax=256M\n")
+    assert unit.contains("\nStandardOutput=append:/var/log/projects/blog/app.log\nStandardError=inherit\n")
+    // The slot's port comes after the image's, so it wins.
+    assert (slot.find("\"PORT=4001\"")?) > (slot.find("\"PORT=80\"")?)
+}
+
+test "caddy gets a site, a bare snippet or a directory" {
+    let site = Project.parse("blog", "image: a\nport: 4000\nhosts: [x.y, z.y]")?
+    assert render_caddy(site, "r1", "a").contains("(maek_blog) {\n\treverse_proxy 127.0.0.1:4000\n}\n")
+    assert render_site(site).contains("\nx.y, z.y {\n\timport maek_blog\n}\n")
+    let bare = Project.parse("blog", "image: a\nport: 4000")?
+    assert render_caddy(bare, "r1", "b").contains("127.0.0.1:4001")
+    let files = Project.parse("site", "type: static\nimage: a\nroot: /public")?
+    assert render_caddy(files, "r1", "").contains("root * /srv/projects/site/releases/r1/rootfs/public\n\tfile_server")
+}
+
+test "environment file names are found" {
+    let names = env_file_names("# note\nA=1\n B = x=y\n;C=1\nbroken\n")
+    assert names == ["A", "B"]
+}

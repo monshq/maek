@@ -1,0 +1,193 @@
+/// The files Maek writes for systemd and Caddy. Everything here is text in, text out.
+namespace maek
+
+pub const PROJECTS: str = "/srv/projects"
+pub const CONFIG: str = "/etc/maek/projects"
+pub const UNITS: str = "/etc/systemd/system"
+pub const CADDY: str = "/etc/caddy/maek"
+pub const SITES: str = "/etc/caddy/sites"
+pub const LOGS: str = "/var/log/projects"
+
+/// One unpacked build. `command`, `env` and `workdir` are what the image asked for.
+@derive(std.Json, Eq, Show)
+pub struct Release {
+    pub id: str
+    pub image: str
+    pub digest: str
+    pub created: u64
+    pub command: Vec<str>
+    pub env: Vec<str>
+    pub workdir: str
+}
+
+pub fn home(name: str) -> str { "$PROJECTS/$name" }
+
+pub fn release_dir(name: str, id: str) -> str { "$PROJECTS/$name/releases/$id" }
+
+pub fn unit_name(name: str, slot: str) -> str { "maek-$name@$slot.service" }
+
+/// The unit both slots share. The person who runs the machine owns it.
+pub fn unit_path(name: str) -> str { "$UNITS/maek-$name@.service" }
+
+pub fn slot_dir(name: str, slot: str) -> str { "$UNITS/${unit_name(name, slot)}.d" }
+
+/// What Maek adds to that unit for one slot. `systemctl edit` writes `override.conf`, which comes
+/// after this name, so it wins.
+pub fn slot_path(name: str, slot: str) -> str { "${slot_dir(name, slot)}/10-maek.conf" }
+
+/// The snippet with the current port or directory. Maek owns it.
+pub fn caddy_path(name: str) -> str { "$CADDY/$name.caddy" }
+
+/// The site that imports the snippet. The person who runs the machine owns it.
+pub fn site_path(name: str) -> str { "$SITES/$name.caddy" }
+
+pub fn log_path(name: str) -> str { "$LOGS/$name/app.log" }
+
+pub fn user_name(name: str) -> str { "maek-$name" }
+
+/// The slot a new release starts in: the one not in use.
+pub fn other_slot(slot: str) -> str { if slot == "a" { "b" } else { "a" } }
+
+pub fn slot_port(p: Project, slot: str) -> u64 {
+    if p.port == 0 { 0 } else if slot == "b" { p.port + 1 } else { p.port }
+}
+
+/// Quotes one word for a unit file. systemd expands `%` everywhere and `$` in commands.
+pub fn quote(text: str, in_command: bool) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '%' {
+            out.push_str("%%")
+        } else if c == '$' && in_command {
+            out.push_str("$$$$")
+        } else if c < 32 || c == 127 {
+            out.push_str("\\x")
+            out.push_byte(hex.byte((c / 16).to_u64()))
+            out.push_byte(hex.byte((c % 16).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// The unit for both slots, written once. Only `/tmp` and the project's data directory are writable.
+pub fn render_unit(p: Project) -> str {
+    let user = user_name(p.name)
+    let out = """
+        # Yours to edit: maek wrote this once and won't change it again.
+        # Apply your changes:  maek deploy ${p.name}
+        # Start over:          maek reset-config ${p.name}
+        #
+        # The command, port, release and variables come from the project file and the image.
+        # They are in maek-${p.name}@<slot>.service.d/10-maek.conf, which every deploy rewrites.
+        [Unit]
+        Description=${p.name} (slot %i)
+        # To start after another service, add it to both lines.
+        Wants=network-online.target
+        After=network-online.target postgresql.service redis-server.service
+        StartLimitIntervalSec=0
+
+        [Service]
+        Type=exec
+        User=$user
+        Group=$user
+
+        """
+    if p.memory.len() > 0 { out.push("MemoryMax=${p.memory}\n") }
+    out.push("""
+        Restart=always
+        RestartSec=2
+        TimeoutStopSec=30
+        StandardOutput=append:${log_path(p.name)}
+        StandardError=inherit
+
+        MountAPIVFS=yes
+        BindReadOnlyPaths=-/etc/resolv.conf -/etc/hosts
+        NoNewPrivileges=yes
+        CapabilityBoundingSet=
+        PrivateTmp=yes
+        PrivateDevices=yes
+        ProtectSystem=strict
+        ProtectProc=invisible
+        ProtectKernelTunables=yes
+        ProtectKernelModules=yes
+        ProtectKernelLogs=yes
+        ProtectControlGroups=yes
+        ProtectClock=yes
+        ProtectHostname=yes
+        RestrictSUIDSGID=yes
+        RestrictRealtime=yes
+        RestrictNamespaces=yes
+        LockPersonality=yes
+
+        [Install]
+        WantedBy=multi-user.target
+
+        """)
+    out
+}
+
+/// What makes `slot` run `release`, which is the program's whole file system.
+pub fn render_slot(p: Project, release: Release, command: Vec<str>, slot: str) -> str {
+    let words: Vec<str> = [quote(w, true) for w in command]
+    let out = """
+        # Written by maek on every deploy. Edit ${unit_path(p.name)} instead.
+        [Service]
+        RootDirectory=${release_dir(p.name, release.id)}/rootfs
+        WorkingDirectory=${release.workdir}
+
+        """
+    if p.data.len() > 0 { out.push("BindPaths=${home(p.name)}/data:${p.data}\n") }
+    out.push("Environment=\"HOME=/tmp\"\n")
+    for entry in release.env { out.push("Environment=${quote(entry, false)}\n") }
+    for v in p.env { out.push("Environment=${quote("${v.name}=${v.value}", false)}\n") }
+    if p.port > 0 { out.push("Environment=\"${p.port_env}=${slot_port(p, slot)}\"\n") }
+    if p.env_file.len() > 0 { out.push("EnvironmentFile=${p.env_file}\n") }
+    out.push("ExecStart=\nExecStart=${std.text.join(words, " ")}\n")
+    out
+}
+
+/// A snippet named `maek_<name>` that leads to the running release.
+pub fn render_caddy(p: Project, release_id: str, slot: str) -> str {
+    let out = "# Written by maek on every deploy. Your site imports it.\n(maek_${p.name}) {\n"
+    if p.kind is .Static {
+        out.push("\troot * ${release_dir(p.name, release_id)}/rootfs${p.root}\n\tfile_server\n")
+    } else {
+        out.push("\treverse_proxy 127.0.0.1:${slot_port(p, slot)}\n")
+    }
+    out.push("}\n")
+    out
+}
+
+/// The site for a project with `hosts`, written once.
+pub fn render_site(p: Project) -> str {
+    """
+    # Yours to edit: maek wrote this once and won't change it again.
+    # Apply your changes:  systemctl reload caddy
+    # Start over:          maek reset-config ${p.name}
+    ${std.text.join(p.hosts, ", ")} {
+    \timport maek_${p.name}
+    }
+
+    """
+}
+
+/// The names an environment file sets, by systemd's rules: `NAME=value`, `#` and `;` comments.
+pub fn env_file_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("#") || line.starts_with(";") { continue }
+        let at = line.find("=") ?? continue
+        out.push(line[0..at].trim())
+    }
+    out
+}

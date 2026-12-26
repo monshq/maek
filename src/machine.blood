@@ -1,0 +1,80 @@
+/// The machine Maek works on: programs it runs and files it writes. Tests replace all of it.
+namespace maek
+
+pub bundle maek.Machine = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+
+const QUICK: i64 = 60
+const SLOW: i64 = 900
+
+priv fn command(program: str, args: Vec<str>, seconds: i64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = (seconds * 1_000_000_000).to_u64()
+    cmd
+}
+
+/// Runs a program and returns what it printed. A failure carries the program's own words.
+pub fn run_for(seconds: i64, program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Failure } {
+    try { std.sys.Process.run(command(program, args, seconds))?.stdout.trim() } catch {
+        std.sys.Nonzero { output } => {
+            let said = if output.stderr.trim().len() > 0 { output.stderr.trim() } else { output.stdout.trim() }
+            fail Failure { message: "$program ${args.get(0) ?? ""} failed: $said" }
+        }
+        std.sys.IoError { path, kind } => fail Failure.from_io("running $program", std.sys.IoError { path, kind })
+    }
+}
+
+pub fn run(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Failure } {
+    run_for(QUICK, program, args)?
+}
+
+/// Whether a program succeeds, for questions a failure answers.
+pub fn succeeds(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    (try run(program, args)).is_ok()
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.exists(path)? } catch { e => fail Failure.from_io("checking", e) }
+}
+
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { path: at, kind } => fail Failure.from_io("reading", std.sys.IoError { path: at, kind })
+        std.Malformed { .. } => fail Failure { message: "reading $path: not text" }
+    }
+}
+
+/// A file's size, or `0` when there is no such file.
+pub fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(stat) => stat.len, .Err(_) => 0 }
+}
+
+/// Replaces a file in one step, so a crash leaves the old one or the new one.
+pub fn write(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.write_text(path, text)? } catch { e => fail Failure.from_io("writing", e) }
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { e => fail Failure.from_io("creating", e) }
+}
+
+pub fn remove(path: str) needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.remove_tree(path)? } catch { e => fail Failure.from_io("removing", e) }
+}
+
+pub fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    if !exists(dir)? { return [] }
+    try { [e.name.clone() for e in std.sys.Fs.list(dir)?] } catch { e => fail Failure.from_io("listing", e) }
+}
+
+pub fn now_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+}
+
+/// Finishes a cleanup step that follows a failure. Its own failure is shown, but the first one matters more.
+pub fn clean_up(step: Result<(), Failure>) needs { std.sys.Stdio } {
+    if step is .Err(e) { say("while cleaning up: ${e.message}") }
+}

@@ -1,0 +1,52 @@
+namespace maek
+
+const SECRET: str = "0123456789abcdef"
+
+fn post(token: str, body: str) -> u16 needs { http.App } {
+    http.call(.Post, "/webhook/deploy", "Content-Type: application/json\r\nX-Webhook-Token: $token\r\n", body).status
+}
+
+test "only a known project with the right token is queued" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, Hook(SECRET.clone()) } {
+        make_dir(CONFIG)?
+        make_dir(QUEUE)?
+        write("$CONFIG/blog.yaml", "")?
+        assert post("wrong", "{\"service\":\"blog\"}") == 401
+        assert post("", "{\"service\":\"blog\"}") == 401
+        assert post(SECRET, "{\"service\":\"nope\"}") == 404
+        assert post(SECRET, "{\"service\":\"../projects/blog\"}") == 404
+        assert post(SECRET, "nonsense") == 400
+        assert names_in(QUEUE)? == []
+        assert post(SECRET, "{\"service\":\"blog\"}") == 202
+        assert names_in(QUEUE)? == ["blog"]
+    }
+}
+
+test "the worker empties the queue even when a deploy fails" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("")?
+        make_dir(QUEUE)?
+        enqueue("blog")?
+        enqueue("gone")?
+        assert work_queue()? == 1
+        assert names_in(QUEUE)? == []
+        assert Stage.active() == ["maek-blog@a.service"]
+    }
+}
+
+test "without a token anyone may queue a known project" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, Hook("") } {
+        make_dir(CONFIG)?
+        make_dir(QUEUE)?
+        write("$CONFIG/blog.yaml", "")?
+        assert post("", "{\"service\":\"nope\"}") == 404
+        assert post("", "{\"service\":\"blog\"}") == 202
+        assert names_in(QUEUE)? == ["blog"]
+    }
+}
+
+test "a token may be left out but not be weak" {
+    provide { std.sys.Env.Empty } { assert token_from_env()? == "" }
+    let weak = std.sys.EnvMap.from([("MAEK_WEBHOOK_TOKEN", "short")])?
+    provide { std.sys.Env.Fixed(move weak) } { assert (try token_from_env()) is .Err(_) }
+}

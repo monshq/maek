@@ -1,0 +1,11 @@
+# A program that depends on its image: Alpine's C library, its PATH, and shell quoting.
+FROM docker.io/library/alpine:3.20
+RUN apk add --no-cache busybox-extras >/dev/null
+ENV GREETING="50% off & \"more\""
+WORKDIR /srv/app
+COPY start.sh .
+# A layer of its own: Podman's build cache ignores an ARG that only sets ENV.
+ARG VERSION
+RUN echo "$VERSION" > version
+ENTRYPOINT ["sh", "start.sh"]
+CMD ["$HOME"]

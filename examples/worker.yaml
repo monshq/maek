@@ -1,0 +1,5 @@
+# A program that takes no requests. Without a port it can't run two copies side by side.
+image: cr.example.com/worker:latest
+strategy: restart
+command: [/app/worker, --queue, default]
+data: /app/data

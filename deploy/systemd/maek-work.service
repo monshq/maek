@@ -1,0 +1,6 @@
+[Unit]
+Description=Maek queued deploys
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/maek work

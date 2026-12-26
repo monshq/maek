@@ -1,0 +1,133 @@
+/// The `maek` command.
+namespace maek
+
+const USAGE: str = """
+    maek runs small projects on this machine with systemd.
+
+      maek validate                      check every project file
+      maek status [NAME]                 what runs, and every file behind it
+      maek deploy NAME [--image IMAGE]   get the latest build and switch to it
+      maek releases NAME                 past deploys and the releases on disk
+      maek rollback NAME [RELEASE]       go back, and stay there until the next `deploy`
+      maek stop NAME | start NAME        a stopped project ignores webhooks
+      maek reset-config NAME             write its systemd and Caddy files again
+      maek logs NAME [-f]                the program's output
+
+      maek serve [PORT]                  take webhooks (default port 8099)
+      maek work                          deploy what webhooks queued
+
+    Project files are in /etc/maek/projects, releases in /srv/projects.
+
+    """
+
+priv fn usage(what: str) -> Failure { Failure { message: "$what\n\n$USAGE" } }
+
+priv fn print(text: str) needs { std.sys.Stdio } fails { Failure } {
+    try { std.sys.Stdio.write_out(text)? } catch { e => fail Failure.from_io("printing", e) }
+}
+
+priv fn show_releases(name: str) needs { maek.Machine } fails { Failure } {
+    let _ = load_project(name)?
+    let state = State.load(name)?
+    print("On disk, newest first:\n")?
+    for r in releases_of(name)? {
+        let mark = if r.id == state.release { "*" } else { " " }
+        print("$mark ${r.id}  ${stamp(r.created)}  ${r.image}\n")?
+    }
+    print("\nHistory, oldest first:\n")?
+    for e in state.history {
+        let word = if e.ok { "ok" } else { "FAILED" }
+        let why = e.detail.lines().get(0) ?? ""
+        print("  ${stamp(e.at)}  ${pad(e.action, 10)}${e.release}  ${pad(word, 8)}$why\n")?
+    }
+}
+
+priv fn show_logs(name: str, follow: bool) needs { maek.Machine } fails { Failure } {
+    let _ = load_project(name)?
+    let path = log_path(name)
+    if !exists(path)? { fail Failure { message: "$name has no log yet: $path does not exist" } }
+    let cmd = std.sys.command("tail")
+    cmd.args = ["--lines", "200"]
+    if follow { cmd.args.push("--follow=name") }
+    cmd.args.push(path)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    try { let _ = std.sys.Process.run_status(cmd)? } catch { e => fail Failure.from_io("reading logs", e) }
+}
+
+priv fn run_command(args: Vec<str>) needs { std.sys.Host } fails { Failure } {
+    let verb = args.get(0) ?? ""
+    let name = args.get(1) ?? ""
+    let third = args.get(2) ?? ""
+    let most: u64 = match verb {
+        "deploy" => 4
+        "rollback" | "logs" => 3
+        "status" | "releases" | "stop" | "start" | "reset-config" | "serve" => 2
+        _ => 1
+    }
+    if args.len() > most { fail usage("too many arguments for '$verb'") }
+    let named = verb == "deploy" || verb == "rollback" || verb == "releases" || verb == "stop" || verb == "start" || verb == "reset-config" || verb == "logs"
+    if named && name.len() == 0 { fail usage("'$verb' needs a project name") }
+    match verb {
+        "validate" => {
+            let all = load_all()?
+            for p in all { let _ = check_env_file(p)? }
+            print("${all.len()} project files are valid\n")?
+        }
+        "status" => print(status_report(Paint.for_stdout(), name)?)?
+        "deploy" => {
+            if args.len() == 3 || (args.len() == 4 && third != "--image") { fail usage("expected: maek deploy NAME [--image IMAGE]") }
+            let image = args.get(3) ?? ""
+            if image.starts_with("-") || !plain(image, "./:_-@") { fail Failure { message: "'$image' is not an image name" } }
+            let _ = deploy(name, image, false)?
+        }
+        "releases" => show_releases(name)?
+        "rollback" => { let _ = rollback(name, third)? }
+        "stop" => stop(name)?
+        "start" => start(name)?
+        "reset-config" => reset_config(name)?
+        "logs" => {
+            if third.len() > 0 && third != "-f" { fail usage("expected: maek logs NAME [-f]") }
+            show_logs(name, third == "-f")?
+        }
+        "serve" => {
+            let port = if name.len() == 0 { 8099 } else { std.num.parse_u64(name) ?? 0 }
+            if port == 0 || port > 65535 { fail Failure { message: "'$name' is not a port" } }
+            serve(port.to_u16())?
+        }
+        "work" => {
+            let failed = work_queue()?
+            if failed > 0 { fail Failure { message: "$failed queued deploys failed" } }
+        }
+        "" | "help" | "--help" | "-h" => print(USAGE)?
+        _ => fail usage("unknown command '$verb'")
+    }
+}
+
+/// Takes webhooks from this machine only; Caddy forwards them.
+priv fn serve(port: u16) needs { std.sys.Host } fails { Failure } {
+    let token = token_from_env()?
+    provide { Hook(token.clone()) } {
+        try {
+            let access = if token.len() > 0 { "a token is required" } else { "no token is set, so anyone who can reach it may ask for a deploy" }
+            say("webhook: listening on 127.0.0.1:$port; $access")
+            let listener = http.listen(port)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+        } catch {
+            std.sys.IoError { path, kind } => fail Failure.from_io("serving webhooks", std.sys.IoError { path, kind })
+            _ => fail Failure { message: "webhook routes conflict" }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run_command(std.os.args())?
+            0
+        } catch { Failure { message } => { say("maek: $message"); 1 } }
+    }
+}
