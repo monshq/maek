@@ -11,11 +11,21 @@ env:
   S3_ASSET_HOST: https://phoenix.example.com
   DB_HOSTNAME: localhost
   DB_NAME: phoenix
-  # Two copies run for a moment during a deploy, and Erlang refuses two nodes with one name.
-  # This only works if the release's rel/env.sh.eex doesn't set it regardless. There, use:
-  # export RELEASE_DISTRIBUTION="${RELEASE_DISTRIBUTION:-sname}"
-  RELEASE_DISTRIBUTION: none
   # The release directory is read-only, and a release writes its runtime config on start.
   RELEASE_TMP: /tmp
 # DB_USERNAME, DB_PASSWORD, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY and SECRET_KEY_BASE.
 env_file: /etc/maek/secrets/phoenix.env
+
+# Two copies run for a moment during a deploy, and Erlang's name registry (epmd) refuses two nodes
+# with one name. Give each copy a port of its own instead, in the release's rel/env.sh.eex:
+#
+#   export RELEASE_DISTRIBUTION=name
+#   export RELEASE_NODE="<%= @release.name %>@127.0.0.1"
+#   ERL_FLAGS="-start_epmd false -erl_epmd_port $((PHX_PORT + 10000))"
+#   case $RELEASE_COMMAND in
+#     start*|daemon*) ERL_FLAGS="$ERL_FLAGS -kernel inet_dist_use_interface {127,0,0,1}" ;;
+#     *) ERL_FLAGS="$ERL_FLAGS -dist_listen false" ;;
+#   esac
+#   export ERL_FLAGS
+#
+# Then this opens a console in the running copy: sudo maek exec phoenix bin/phoenix remote

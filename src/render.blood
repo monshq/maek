@@ -155,6 +155,33 @@ pub fn render_slot(p: Project, release: Release, command: Vec<str>, slot: str) -
     out
 }
 
+/// Arguments for `systemd-run` to run `words` as the program would run: in the release in `slot`,
+/// with its user, variables and data. It's a process of its own, so it can't use up the program's
+/// memory or stop with it.
+pub fn exec_args(p: Project, release: Release, slot: str, words: Vec<str>, terminal: bool) -> Vec<str> {
+    let user = user_name(p.name)
+    let out: Vec<str> = ["--quiet", "--collect", "--wait", "--service-type=exec", if terminal { "--pty" } else { "--pipe" }]
+    let properties: Vec<str> = [
+        "Description=${p.name}: maek exec", "User=$user", "Group=$user"
+        "RootDirectory=${release_dir(p.name, release.id)}/rootfs", "WorkingDirectory=${release.workdir}"
+        "MountAPIVFS=yes", "BindReadOnlyPaths=-/etc/resolv.conf -/etc/hosts"
+        "NoNewPrivileges=yes", "CapabilityBoundingSet=", "PrivateTmp=yes", "ProtectSystem=strict"
+    ]
+    if p.data.len() > 0 { properties.push("BindPaths=${home(p.name)}/data:${p.data}") }
+    if p.env_file.len() > 0 { properties.push("EnvironmentFile=${p.env_file}") }
+    for text in properties { out.push("--property=$text") }
+    out.push("--setenv=HOME=/tmp")
+    for entry in release.env { out.push("--setenv=$entry") }
+    for v in p.env { out.push("--setenv=${v.name}=${v.value}") }
+    if p.port > 0 { out.push("--setenv=${p.port_env}=${slot_port(p, slot)}") }
+    // systemd-run looks for the program on this machine, not in the image. `env` is on both, and
+    // finds the real one in the image.
+    out.push("--")
+    out.push("/usr/bin/env")
+    for word in words { out.push(word.replace("$$", "$$$$")) }
+    out
+}
+
 /// A snippet named `maek_<name>` that leads to the running release.
 pub fn render_caddy(p: Project, release_id: str, slot: str) -> str {
     let out = "# Written by maek on every deploy. Your site imports it.\n(maek_${p.name}) {\n"

@@ -58,11 +58,14 @@ sudo maek rollback blog 8d4fdc7b53e9
 sudo maek stop blog                  # webhooks leave it alone until `start` or `deploy`
 sudo maek reset-config blog          # write its systemd and Caddy files again
 sudo maek logs blog -f
+sudo maek exec blog bin/blog remote  # any command from the image, in the running release
 ```
 
 A deploy starts the new release beside the old one, waits until it's healthy, moves Caddy to it, and stops the old one. If anything fails first, the old release keeps running and Maek prints the new one's last log lines. A release is an exact build, so a rollback never depends on what a tag means today, or on the registry.
 
 A rollback also pins the project: webhooks skip it, so CI can't bring the bad release back. `maek deploy` gets the latest build and removes the pin.
+
+`maek exec` starts a separate process with the program's files, user and variables. It has a `/tmp` of its own. It needs `/usr/bin/env` in the image.
 
 After you edit a project file or its `env_file`, run `maek deploy` to apply it.
 

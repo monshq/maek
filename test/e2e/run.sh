@@ -63,6 +63,10 @@ check "other sites keep working" "still here" "$(on "curl -s -H 'Host: other.tes
 check "status" "running" "$(on 'maek status')"
 check "deploying the same build changes nothing" "nothing to do" "$(on 'maek deploy blog')"
 
+check "exec runs in the image as the project's user" "$(on 'id -u maek-blog')|v1|quiet mode|s3cret|4000|\$HOME" "$(on 'maek exec blog sh -c '\''echo "$(id -u)|$(cat version)|$MODE|$SECRET|$PORT|$1"'\'' sh "\$HOME"')"
+check "exec keeps the exit code" "exit=7" "$(on 'maek exec blog sh -c "exit 7"; echo "exit=$?"')"
+check "exec reads its input" "typed" "$(on 'echo typed | maek exec blog cat')"
+check "exec has a terminal when there is one" "/dev/" "$(podman exec -t "$box" maek exec blog tty)"
 publish v2
 on "(while [ ! -e /tmp/stop ]; do curl -s -f -m 5 -H 'Host: blog.test' http://127.0.0.1/ | grep -q '^v[12]|' && echo ok || echo bad; sleep 0.02; done > /tmp/hits) >/dev/null 2>&1 &"
 token=0123456789abcdef

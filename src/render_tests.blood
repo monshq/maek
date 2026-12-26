@@ -44,6 +44,16 @@ test "the unit is shared and the slot file runs the release" {
     assert (slot.find("\"PORT=4001\"")?) > (slot.find("\"PORT=80\"")?)
 }
 
+test "exec runs a command the way the program runs" {
+    let p = Project.parse("blog", "image: a\nport: 4000\nenv: {MODE: 'a 50%'}\nenv_file: /s.env\ndata: /data")?
+    let args = exec_args(p, sample_release(), "b", ["bin/blog", "rpc", "$$x"], false)
+    for want in [
+        "--pipe", "--property=User=maek-blog", "--property=EnvironmentFile=/s.env", "--setenv=MODE=a 50%", "--setenv=PORT=4001"
+        "--property=RootDirectory=/srv/projects/blog/releases/abc123abc123/rootfs", "--property=BindPaths=/srv/projects/blog/data:/data"
+    ] { assert args.contains(want) }
+    assert args.slice(args.len() - 5, args.len()) == ["--", "/usr/bin/env", "bin/blog", "rpc", "$$$$x"]
+}
+
 test "caddy gets a site, a bare snippet or a directory" {
     let site = Project.parse("blog", "image: a\nport: 4000\nhosts: [x.y, z.y]")?
     assert render_caddy(site, "r1", "a").contains("(maek_blog) {\n\treverse_proxy 127.0.0.1:4000\n}\n")

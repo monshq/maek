@@ -12,6 +12,7 @@ const USAGE: str = """
       maek stop NAME | start NAME        a stopped project ignores webhooks
       maek reset-config NAME             write its systemd and Caddy files again
       maek logs NAME [-f]                the program's output
+      maek exec NAME COMMAND [ARG...]    run a command in the running release
 
       maek serve [PORT]                  take webhooks (default port 8099)
       maek work                          deploy what webhooks queued
@@ -55,18 +56,39 @@ priv fn show_logs(name: str, follow: bool) needs { maek.Machine } fails { Failur
     try { let _ = std.sys.Process.run_status(cmd)? } catch { e => fail Failure.from_io("reading logs", e) }
 }
 
+/// Runs a command in the release that is running, and ends with that command's exit code.
+priv fn exec(name: str, words: Vec<str>) needs { std.sys.Host } fails { Failure } {
+    let p = load_project(name)?
+    let state = State.load(name)?
+    if !(p.kind is .App) || state.release.len() == 0 { fail Failure { message: "$name has no release to run a command in" } }
+    let _ = check_env_file(p)?
+    let terminal = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("systemd-run"))]
+    for arg in exec_args(p, load_release(name, state.release)?, state.slot, words, terminal) { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(arg))) }
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let done = try { std.sys.run_raw_inherit(std.sys.RawCommand { argv, cwd: "", env: .None, raw_win_args: .None }, options)? } catch {
+        e => fail Failure.from_io("running systemd-run", e)
+    }
+    match done {
+        .Code(0) => ()
+        .Code(code) => std.sys.Process.exit(code)
+        _ => fail Failure { message: "the command was stopped by a signal" }
+    }
+}
+
 priv fn run_command(args: Vec<str>) needs { std.sys.Host } fails { Failure } {
     let verb = args.get(0) ?? ""
     let name = args.get(1) ?? ""
     let third = args.get(2) ?? ""
     let most: u64 = match verb {
+        "exec" => args.len()
         "deploy" => 4
         "rollback" | "logs" => 3
         "status" | "releases" | "stop" | "start" | "reset-config" | "serve" => 2
         _ => 1
     }
     if args.len() > most { fail usage("too many arguments for '$verb'") }
-    let named = verb == "deploy" || verb == "rollback" || verb == "releases" || verb == "stop" || verb == "start" || verb == "reset-config" || verb == "logs"
+    let named = verb == "deploy" || verb == "rollback" || verb == "releases" || verb == "stop" || verb == "start" || verb == "reset-config" || verb == "logs" || verb == "exec"
     if named && name.len() == 0 { fail usage("'$verb' needs a project name") }
     match verb {
         "validate" => {
@@ -89,6 +111,10 @@ priv fn run_command(args: Vec<str>) needs { std.sys.Host } fails { Failure } {
         "logs" => {
             if third.len() > 0 && third != "-f" { fail usage("expected: maek logs NAME [-f]") }
             show_logs(name, third == "-f")?
+        }
+        "exec" => {
+            if args.len() < 3 { fail usage("expected: maek exec NAME COMMAND [ARG...]") }
+            exec(name, args.slice(2, args.len()))?
         }
         "serve" => {
             let port = if name.len() == 0 { 8099 } else { std.num.parse_u64(name) ?? 0 }
