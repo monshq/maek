@@ -1,3 +1,5 @@
+<img src="assets/icon.svg" alt="A drop of blood with the Korean syllable 맥" width="120">
+
 # Maek
 
 Maek (맥, "pulse") runs small projects on one machine. CI pushes an image to a registry; Maek unpacks it, runs it with systemd, and points Caddy at it. No container runs, and once a project is up, Maek itself doesn't need to.
