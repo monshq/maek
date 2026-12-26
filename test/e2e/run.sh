@@ -34,8 +34,8 @@ on "printf '{\n auto_https off\n}\nimport /etc/caddy/maek/*.caddy\nimport /etc/c
 need "install" "maek is installed" "$(on /root/maek/install.sh)"
 check "installing again is safe" "maek is installed" "$(on /root/maek/install.sh)"
 podman cp examples "$box:/root/examples"
-on "cp /root/examples/*.yaml /etc/maek/projects/; umask 077; : > /etc/maek/secrets/phoenix.env"
-check "the examples are valid" "3 project files are valid" "$(on 'maek validate')"
+on "cp /root/examples/*.yaml /etc/maek/projects/; umask 077; : > /etc/maek/secrets/phoenix.env; : > /etc/maek/secrets/blood-browser.env"
+check "the examples are valid" "4 project files are valid" "$(on 'maek validate')"
 on "rm /etc/maek/projects/*.yaml"
 
 on "cat > /etc/maek/projects/blog.yaml <<Y

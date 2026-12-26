@@ -151,11 +151,12 @@ priv fn show_project(paint: Paint, p: Project, caddyfile: str) -> str needs { ma
         out.push(file(paint, "systemd", unit_path(p.name), "yours to edit", true)?)
         out.push(file(paint, "", slot_path(p.name, state.slot), "written by maek", true)?)
     }
-    if deployed && p.hosts.len() > 0 {
+    let site = p.hosts.len() > 0 || exists(site_path(p.name))?
+    if deployed && site {
         let note = if caddyfile.contains("import $SITES/") { "yours to edit" } else { paint.red("not used: add `import $SITES/*.caddy` to $CADDYFILE") }
         out.push(file(paint, "caddy", site_path(p.name), note, true)?)
     }
-    if deployed && (!is_app || p.port > 0) { out.push(file(paint, if p.hosts.len() > 0 { "" } else { "caddy" }, caddy_path(p.name), "written by maek", true)?) }
+    if deployed && (!is_app || p.port > 0) { out.push(file(paint, if site { "" } else { "caddy" }, caddy_path(p.name), "written by maek", true)?) }
     if own_site { out.push(file(paint, "caddy site", CADDYFILE, "yours", true)?) }
     if deployed {
         out.push(file(paint, "release", release_dir(p.name, state.release), "read-only", true)?)

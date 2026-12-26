@@ -417,7 +417,9 @@ pub fn reset_config(name: str) needs { maek.Machine } fails { Failure } {
         let site = site_path(name)
         make_dir(SITES)?
         let before: Option<str> = if exists(site)? { .Some(read(site)?) } else { .None }
-        if replace_own(site, if has_site(p) { render_site(p) } else { "" })? {
+        // Without hosts, now or before, a site there was written by a person.
+        let ours = has_site(p) || (state.seed.clone() ?? Seed {}).hosts.len() > 0
+        if ours && replace_own(site, if has_site(p) { render_site(p) } else { "" })? {
             if (try apply_caddy()) is .Err(e) {
                 match before {
                     .Some(text) => clean_up(try write_readable(site, text))

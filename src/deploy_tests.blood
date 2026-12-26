@@ -216,6 +216,19 @@ test "settings that no longer reach a person's own files are reported until they
     }
 }
 
+test "a site written by hand for a project without hosts is listed and left alone" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        make_dir(CONFIG)?
+        make_dir(UNITS)?
+        write("$CONFIG/blog.yaml", "image: r/blog:latest\nport: 4000\nhealth_timeout: 3")?
+        let _ = deploy("blog", "", false)?
+        write(site_path("blog"), "mine")?
+        reset_config("blog")?
+        assert read(site_path("blog"))? == "mine"
+        assert status_report(Paint { on: false }, "blog")?.contains(site_path("blog"))
+    }
+}
+
 test "a refused site is put back by reset-config" {
     provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
         write_project("")?

@@ -109,6 +109,19 @@ blog.example.com {
 }
 ```
 
+### A service for other projects
+
+A project moves between two ports, so other programs can't rely on either. Let Caddy give it one address that only this machine can reach, in `/etc/caddy/sites/<name>.caddy`:
+
+```
+http://127.0.0.1:9222 {
+    bind 127.0.0.1
+    import maek_<name>
+}
+```
+
+[`examples/blood-browser.yaml`](examples/blood-browser.yaml) is a complete one.
+
 ## Logs
 
 Everything a program prints goes to `/var/log/projects/<name>/app.log`. Lines are written as they are, so a program that wants timestamps adds its own. Every user on the machine can read it, so `maek logs <name>` needs no `sudo`, and programs should keep secrets out of their output.

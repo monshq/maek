@@ -1,0 +1,18 @@
+# A service that only other programs on this machine use. Maek moves it between two ports, so Caddy
+# gives it one address that stays. In /etc/caddy/sites/blood-browser.caddy, after the first deploy:
+#
+#   http://127.0.0.1:9222 {
+#       bind 127.0.0.1
+#       import maek_blood-browser
+#   }
+#
+# This is version 0.1.2.
+image: ghcr.io/context-dot-dev/blood-browser@sha256:977f651f5aa88240f74471f08d9cf078cfe7576878874d89acb56c7bd40d44c8
+port: 4200
+command:
+  - sh
+  - -c
+  - exec blood-browser serve --host 127.0.0.1 --port "$PORT" --workers 1 --in-flight 1 --memory-mb 384
+memory: 512M
+# BLOOD_BROWSER_TOKEN. With a token the browser refuses to open private addresses.
+env_file: /etc/maek/secrets/blood-browser.env
