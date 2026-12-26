@@ -64,7 +64,9 @@ sudo maek logs                       # webhooks and the deploys they start
 sudo maek exec blog bin/blog remote  # any command from the image, in the running release
 ```
 
-A deploy starts the new release beside the old one, waits until it's healthy, moves Caddy to it, and stops the old one. If anything fails first, the old release keeps running and Maek prints the new one's last log lines. A release is an exact build, so a rollback never depends on what a tag means today, or on the registry.
+A deploy starts the new release beside the old one, waits until it's healthy, moves Caddy to it, and stops the old one. If anything fails first, the old release keeps running and Maek prints the new one's last log lines. `/srv/projects/<name>/current` links to the live release; its files are in `current/rootfs`.
+
+A release is an exact build, so a rollback never depends on what a tag means today, or on the registry.
 
 A rollback also pins the project: webhooks skip it, so CI can't bring the bad release back. `maek deploy` gets the latest build and removes the pin.
 

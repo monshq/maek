@@ -24,6 +24,9 @@ pub fn home(name: str) -> str { "$PROJECTS/$name" }
 
 pub fn release_dir(name: str, id: str) -> str { "$PROJECTS/$name/releases/$id" }
 
+/// A link to the release that is live, for people and scripts. Nothing Maek runs depends on it.
+pub fn current_path(name: str) -> str { "$PROJECTS/$name/current" }
+
 pub fn unit_name(name: str, slot: str) -> str { "maek-$name@$slot.service" }
 
 /// The unit both slots share. The person who runs the machine owns it.

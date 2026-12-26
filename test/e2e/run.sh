@@ -59,6 +59,7 @@ on "systemctl stop squatter"
 need "first deploy" "is live" "$(on 'maek deploy blog')"
 first=$(page)
 need "the page is served through Caddy" "v1|50% off & \"more\"|quiet mode|s3cret|" "$first"
+check "current links to the live release" "v1" "$(on 'cat /srv/projects/blog/current/rootfs/srv/app/version')"
 check "the release is read-only" "release_writable=no" "$first"
 check "a \$ in the command is kept" 'arg=$HOME' "$first"
 check "runs as the project's user" "|uid=$(on 'id -u maek-blog')|" "$first"
@@ -104,6 +105,7 @@ check "a broken build fails" "keeping the old one" "$broken"
 check "with an exit code" "exit=1" "$broken"
 check "and shows its log" "cannot start: broken build" "$broken"
 check "v2 still serves" "v2|" "$(page)"
+check "and current still links to it" "v2" "$(on 'cat /srv/projects/blog/current/rootfs/srv/app/version')"
 
 unit=/etc/systemd/system/maek-blog@.service site=/etc/caddy/sites/blog.caddy
 on "sed -i 's/^MemoryMax=.*/MemoryMax=200M/; s/^\(Wants\|After\)=.*/& storage.service/' $unit
@@ -121,6 +123,7 @@ check "v2 serves on" "v2|" "$(page)"
 podman stop -t 1 "$registry" >/dev/null
 check "rollback works without the registry" "is live" "$(on 'maek rollback blog')"
 check "v1 serves again" "v1|" "$(page)"
+check "current follows a rollback" "v1" "$(on 'cat /srv/projects/blog/current/rootfs/srv/app/version')"
 check "a webhook after a rollback is accepted" '"status":"queued"' "$(hook "$token" blog)"
 sleep 1
 check "but skipped, because the project is pinned" "skipped, a person rolled it back" "$(on 'maek logs')"

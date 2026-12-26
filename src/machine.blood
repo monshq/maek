@@ -74,7 +74,8 @@ pub fn now_seconds() -> u64 needs { std.sys.Clock } {
     if ns < 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
 }
 
-/// Finishes a cleanup step that follows a failure. Its own failure is shown, but the first one matters more.
+/// Finishes a step that must not change the outcome, such as cleaning up after a failure. Its own
+/// failure is only shown.
 pub fn clean_up(step: Result<(), Failure>) needs { std.sys.Stdio } {
-    if step is .Err(e) { say("while cleaning up: ${e.message}") }
+    if step is .Err(e) { say("also failed: ${e.message}") }
 }

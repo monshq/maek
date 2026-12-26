@@ -150,6 +150,7 @@ priv fn activate(p: Project, release: Release, state: State, pin: bool) -> Outco
             kept.pinned = pin
             kept.save(p.name)?
         }
+        clean_up(try link_current(p.name, release.id))
         return .Unchanged
     }
 
@@ -175,6 +176,8 @@ priv fn activate(p: Project, release: Release, state: State, pin: bool) -> Outco
     next.pinned = pin
     next.record(event)
     next.save(p.name)?
+    // The release is live either way, so a link that can't be made is only reported.
+    clean_up(try link_current(p.name, release.id))
 
     if p.kind is .App {
         let _ = run("systemctl", ["enable", "--quiet", unit_name(p.name, slot)])?
@@ -191,6 +194,19 @@ priv fn port_taken(port: u64) -> bool needs { std.sys.Fs } fails { Failure } {
         if exists(table)? && listens(read(table)?, port) { return true }
     }
     false
+}
+
+/// Points `current` at a release. The rename replaces the old link in one step, so it always leads
+/// somewhere.
+priv fn link_current(name: str, id: str) needs { std.sys.Fs } fails { Failure } {
+    let link = current_path(name)
+    let target = "releases/$id"
+    if (std.sys.Fs.read_link(link) ?? "") == target { return }
+    remove("$link.new")?
+    try {
+        std.sys.Fs.symlink(target, "$link.new")?
+        std.sys.Fs.rename("$link.new", link)?
+    } catch { e => fail Failure.from_io("linking the current release", e) }
 }
 
 priv fn switch_app(p: Project, release: Release, command: Vec<str>, state: State, slot: str) needs { maek.Machine } fails { Failure } {

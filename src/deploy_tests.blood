@@ -93,6 +93,7 @@ test "a deploy starts the new release, moves traffic, then stops the old one" {
         assert Stage.active() == ["maek-blog@b.service"]
         assert read(caddy_path("blog"))?.contains("127.0.0.1:4001")
         assert State.load("blog")?.release == "bbbbbbbbbbbb"
+        assert std.sys.Fs.read_link(current_path("blog"))? == "releases/bbbbbbbbbbbb"
         // The new release started before the old one stopped, and the old unit is gone.
         let calls = Stage.calls()
         let started = calls.find_index({ c => c == "systemctl restart maek-blog@b.service" })
@@ -106,7 +107,10 @@ test "the same image and settings change nothing, a new setting does" {
     provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
         write_project("")?
         let _ = deploy("blog", "", false)?
+        // A missing link is put back even when nothing else changes.
+        remove(current_path("blog"))?
         assert deploy("blog", "", true)? == .Unchanged
+        assert std.sys.Fs.read_link(current_path("blog"))? == "releases/aaaaaaaaaaaa"
         write_project("env: {MODE: loud}")?
         assert deploy("blog", "", true)? == .Changed
         write("/s.env", "KEY=1")?
@@ -129,6 +133,7 @@ test "an unhealthy release never gets traffic and the old one keeps running" {
         assert read(caddy_path("blog"))? == caddy
         let state = State.load("blog")?
         assert state.release == "aaaaaaaaaaaa" && state.slot == "a"
+        assert std.sys.Fs.read_link(current_path("blog"))? == "releases/aaaaaaaaaaaa"
         assert !(state.history[1].ok) && state.history[1].release == "bbbbbbbbbbbb"
     }
 }
@@ -248,6 +253,7 @@ test "rollback runs the earlier build, not the tag, and works without the regist
         assert rollback("blog", "")? == .Changed
         let state = State.load("blog")?
         assert state.release == "aaaaaaaaaaaa"
+        assert std.sys.Fs.read_link(current_path("blog"))? == "releases/aaaaaaaaaaaa"
         assert read(slot_path("blog", state.slot))?.contains("/releases/aaaaaaaaaaaa/rootfs")
         assert message_of(try rollback("blog", "../../etc")).contains("not a release id")
     }

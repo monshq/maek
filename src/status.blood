@@ -157,7 +157,10 @@ priv fn show_project(paint: Paint, p: Project, caddyfile: str) -> str needs { ma
     }
     if deployed && (!is_app || p.port > 0) { out.push(file(paint, if p.hosts.len() > 0 { "" } else { "caddy" }, caddy_path(p.name), "written by maek", true)?) }
     if own_site { out.push(file(paint, "caddy site", CADDYFILE, "yours", true)?) }
-    if deployed { out.push(file(paint, "release", release_dir(p.name, state.release), "read-only", true)?) }
+    if deployed {
+        out.push(file(paint, "release", release_dir(p.name, state.release), "read-only", true)?)
+        out.push(file(paint, "", current_path(p.name), "links to it", false)?)
+    }
     if p.data.len() > 0 { out.push(file(paint, "data", "${home(p.name)}/data", "back this up", deployed)?) }
     out.push(file(paint, "state", state_path(p.name), "written by maek", deployed)?)
     if is_app && deployed {
