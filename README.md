@@ -57,7 +57,7 @@ sudo maek rollback blog              # the last release that worked
 sudo maek rollback blog 8d4fdc7b53e9
 sudo maek stop blog                  # webhooks leave it alone until `start` or `deploy`
 sudo maek reset-config blog          # write its systemd and Caddy files again
-sudo maek logs blog -f
+maek logs blog -f
 sudo maek logs                       # webhooks and the deploys they start
 sudo maek exec blog bin/blog remote  # any command from the image, in the running release
 ```
@@ -107,7 +107,7 @@ blog.example.com {
 
 ## Logs
 
-Everything a program prints goes to `/var/log/projects/<name>/app.log`. Lines are written as they are, so a program that wants timestamps adds its own. Root and the `adm` group can read it.
+Everything a program prints goes to `/var/log/projects/<name>/app.log`. Lines are written as they are, so a program that wants timestamps adds its own. Every user on the machine can read it, so `maek logs <name>` needs no `sudo`, and programs should keep secrets out of their output.
 
 `/etc/logrotate.d/maek` rotates these files daily and keeps 14. It's yours to edit; updating Maek doesn't replace it. A few lines can be lost at the moment of rotation, because the running program keeps the file open.
 

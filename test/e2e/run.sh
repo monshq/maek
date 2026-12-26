@@ -53,6 +53,9 @@ printf 'SECRET=s3cret\n' > /etc/maek/secrets/blog.env; chmod 644 /etc/maek/secre
 check "a readable secret is refused" "readable by every user" "$(on 'maek deploy blog')"
 on "chmod 600 /etc/maek/secrets/blog.env"
 
+on "systemd-run --quiet --unit=squatter caddy file-server --root /etc/maek/projects --listen 127.0.0.1:4000"; sleep 1
+check "a port in use is refused" "port 4000 is already in use" "$(on 'maek deploy blog')"
+on "systemctl stop squatter"
 need "first deploy" "is live" "$(on 'maek deploy blog')"
 first=$(page)
 need "the page is served through Caddy" "v1|50% off & \"more\"|quiet mode|s3cret|" "$first"
@@ -153,11 +156,13 @@ check "and keeps the old one" "MemoryMax=200M" "$(on "cat $unit.before-*")"
 check "and the old site" "X-Mine" "$(on "cat $site.before-*")"
 check "and Caddy uses the new one" "mine=0" "mine=$(on "curl -si -H 'Host: blog.test' http://127.0.0.1/ | grep -c X-Mine")"
 check "the program's output is in its log" "starting v1" "$(on 'cat /var/log/projects/blog/app.log')"
+check "any user can read it" "tick v1" "$(on 'setpriv --reuid=nobody --regid=nogroup --clear-groups maek logs blog')"
 check "maek logs shows it" "tick v1" "$(on 'maek logs blog')"
 check "the program can't change its log" "root:root" "$(on 'stat -c %U:%G /var/log/projects/blog/app.log')"
 check "logrotate accepts its config" "exit=0" "$(on 'logrotate -f /etc/logrotate.d/maek; echo "exit=$?"')"
 check "the old log is kept" "starting v1" "$(on 'zcat /var/log/projects/blog/app.log.1.gz')"
 sleep 3
+check "any user can read the rotated log" "starting v1" "$(on 'setpriv --reuid=nobody --regid=nogroup --clear-groups zcat /var/log/projects/blog/app.log.1.gz')"
 check "the running program keeps writing after rotation" "tick v1" "$(on 'cat /var/log/projects/blog/app.log')"
 check "to an emptied file" "starts=0" "starts=$(on 'grep -c starting /var/log/projects/blog/app.log')"
 on "echo '# mine' >> /etc/logrotate.d/maek; /root/maek/install.sh >/dev/null"

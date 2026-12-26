@@ -145,6 +145,24 @@ test "a refused caddy config is put back" {
     }
 }
 
+test "a port that another program holds is refused before anything changes" {
+    provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        write_project("strategy: restart")?
+        let _ = deploy("blog", "", false)?
+        // The next copy goes to port 4001, which is FA1.
+        make_dir("/proc/net")?
+        write("/proc/net/tcp", "  sl  local_address rem_address   st\n   0: 0100007F:0FA1 00000000:0000 0A 00000000:00000000\n")?
+        Stage.set(TWO, true, true)
+        assert message_of(try deploy("blog", "", false)).contains("port 4001 is already in use")
+        assert Stage.active() == ["maek-blog@a.service"]
+        // Only the first deploy stopped slot a, before it started anything there.
+        assert Stage.calls().filter({ c => c == "systemctl stop maek-blog@a.service" }).len() == 1
+        // A connection from that port is not a listener.
+        write("/proc/net/tcp", "   0: 0100007F:0FA1 0100007F:1538 01 00000000:00000000\n")?
+        assert deploy("blog", "", false)? == .Changed
+    }
+}
+
 test "a refused first deploy leaves no site behind" {
     provide { std.sys.MemFs, FakeMachine, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
         write_project("")?

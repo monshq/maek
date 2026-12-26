@@ -119,11 +119,10 @@ priv fn prepare(p: Project) needs { maek.Machine } fails { Failure } {
     if !succeeds("id", ["-u", user.clone()]) {
         let _ = run("useradd", ["--system", "--user-group", "--no-create-home", "--home-dir", home(p.name), "--shell", "/usr/sbin/nologin", user.clone()])?
     }
-    // systemd opens the log as root, so the program can't change it. `adm` is who may read logs.
+    // systemd opens the log as root, so the program can't change it. Everyone may read it.
     let logs = "$LOGS/${p.name}"
     make_dir(logs)?
-    let _ = run("chown", ["root:adm", logs.clone()])?
-    let _ = run("chmod", ["750", logs])?
+    let _ = run("chmod", ["755", logs])?
     let _ = run("chown", ["root:$user", home(p.name)])?
     let _ = run("chmod", ["750", home(p.name)])?
     if p.data.len() > 0 {
@@ -186,9 +185,24 @@ priv fn activate(p: Project, release: Release, state: State, pin: bool) -> Outco
     .Changed
 }
 
+/// Whether any program on this machine listens on `port`.
+priv fn port_taken(port: u64) -> bool needs { std.sys.Fs } fails { Failure } {
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if exists(table)? && listens(read(table)?, port) { return true }
+    }
+    false
+}
+
 priv fn switch_app(p: Project, release: Release, command: Vec<str>, state: State, slot: str) needs { maek.Machine } fails { Failure } {
     let unit = unit_name(p.name, slot)
     let old = if state.slot.len() > 0 && is_active(unit_name(p.name, state.slot)) { unit_name(p.name, state.slot) } else { "" }
+    // An earlier deploy that was cut off may have left this slot running.
+    let _ = succeeds("systemctl", ["stop", unit.clone()])
+    // Another program on the port would answer the health check in the new one's place.
+    let port = slot_port(p, slot)
+    if port > 0 && port_taken(port)? {
+        fail Failure { message: "${p.name}: port $port is already in use by another program; to see which: ss -ltnp 'sport = :$port'" }
+    }
     if !exists(unit_path(p.name))? { write_readable(unit_path(p.name), render_unit(p))? }
     make_dir(slot_dir(p.name, slot))?
     write(slot_path(p.name, slot), render_slot(p, release, command, slot))?

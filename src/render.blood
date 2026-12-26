@@ -207,6 +207,22 @@ pub fn render_site(p: Project) -> str {
     """
 }
 
+/// Whether a table from `/proc/net` has a listener on `port`. A row starts with its number, the
+/// local address as `<hex address>:<hex port>`, the remote address, and the state; `0A` is listening.
+pub fn listens(table: str, port: u64) -> bool {
+    let digits = "0123456789ABCDEF"
+    let wanted = ":"
+    for shift in [4096u64, 256, 16, 1] {
+        let at = port / shift % 16
+        wanted.push(digits[at..at + 1])
+    }
+    for line in table.lines() {
+        let words = line.split_whitespace()
+        if (words.get(1) ?? "").ends_with(wanted) && (words.get(3) ?? "") == "0A" { return true }
+    }
+    false
+}
+
 /// The names an environment file sets, by systemd's rules: `NAME=value`, `#` and `;` comments.
 pub fn env_file_names(text: str) -> Vec<str> {
     let out: Vec<str> = []
