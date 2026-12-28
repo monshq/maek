@@ -4,9 +4,9 @@ default:
 
 # Check types, lint and run the tests
 test:
-    blood check
-    blood test
-    blood lint
+    mise exec -- blood check
+    mise exec -- blood test
+    mise exec -- blood lint
 
 # Build dist/<target>: linux-x64 or linux-arm64
 build target="linux-x64":

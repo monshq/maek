@@ -9,7 +9,7 @@ Maek (맥, "pulse") runs small projects on one machine. CI pushes an image to a 
 - **Podman** only downloads and unpacks images.
 - Postgres, Redis and the like run on the machine as usual. Maek doesn't manage them.
 
-Maek is written in [Blood](https://github.com/anomalyco/blood), which is pre-alpha. The compiler version is pinned in `package.blood`.
+Maek is written in [Blood](https://github.com/anomalyco/blood), which is pre-alpha. [mise](https://mise.jdx.dev) installs the compiler: run `mise install`. Its version is pinned in `mise.toml`, `package.blood` and `deploy/build/Containerfile`; change them together.
 
 ## A project
 

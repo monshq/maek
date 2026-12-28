@@ -10,6 +10,7 @@ pub fn Failure.from_io(doing: str, e: std.sys.IoError) -> Failure {
     let why = match e.kind {
         .NotFound => "not found"
         .Denied => "permission denied; try sudo"
+        .NotPermitted => "operation not permitted"
         .Exists => "already exists"
         .TimedOut => "timed out"
         .Other { code } => "system error $code"

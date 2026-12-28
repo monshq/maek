@@ -1,12 +1,12 @@
 # Builds Linux binaries of Maek. Apple's linker can't, and this keeps the result reproducible.
 FROM docker.io/library/ubuntu:24.04
-ARG BLOOD=0.0.23
+ARG BLOOD=0.0.25
 RUN apt-get update -qq \
  && apt-get install -qq -y --no-install-recommends ca-certificates curl git clang lld libc6-dev \
       gcc-x86-64-linux-gnu libc6-dev-amd64-cross >/dev/null \
  && case "$(uname -m)" in \
-      aarch64) host=arm64; sum=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e ;; \
-      x86_64) host=x86_64; sum=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;; \
+      aarch64) host=arm64; sum=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;; \
+      x86_64) host=x86_64; sum=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;; \
     esac \
  && curl -fsSL -o /tmp/blood.tgz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-$host.tar.gz" \
  && echo "$sum  /tmp/blood.tgz" | sha256sum -c - \
